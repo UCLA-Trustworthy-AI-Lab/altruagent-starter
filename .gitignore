@@ -29,3 +29,6 @@ htmlcov/
 .vscode/
 .idea/
 .DS_Store
+
+# Per-game decision logs from agent/team_agent.py
+logs/
