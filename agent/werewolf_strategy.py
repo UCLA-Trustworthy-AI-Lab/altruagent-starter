@@ -1,41 +1,395 @@
 """Werewolf strategy: OWNED BY THE WEREWOLF TEAMMATE.
 
-Stub for now: every hook is the no-op default, so Werewolf plays exactly like
-examples/llm_agent.py. Only edit this file for Werewolf work, so it never
-conflicts with Pokémon work.
+Plugs into agent/team_agent.py through the hooks in agent/strategy_base.py.
+The model makes every choice; code keeps memory, computes numbers, ranks
+options and vetoes clearly self-harmful votes.
 
-Hook points (see agent/strategy_base.py for the call order):
+- ``observe``: per-game memory (agent/werewolf/memory.py).
+- ``system_prompt``: a role-specific prompt (agent/werewolf/prompts.py).
+- ``prompt_context``: the "numbers" block (agent/werewolf/stats.py), a ranked
+  list for the current decision, and directives (seer CLAIM NOW, wolf
+  COUNTER-CLAIM NOW, the night target agreed with allies).
+- ``override_message``: wolves send ONE templated private message per living
+  ally per discussion proposing tonight's target ("Tonight: Player5?"). The
+  model still chooses the actual kill at night.
+- ``review_action``: vetoes (a villager/seer abstaining; the seer not voting a
+  known living wolf; a wolf voting an ally outside the bus condition; a vote
+  for a player cleared by an uncontested seer claim), a better choice when the
+  model gave no answer (FALLBACK), and a scrub of ``reasoning_summary`` so it
+  never leaks our role, allies or unclaimed seer results.
 
-- ``observe``: build per-game memory from every state: your role and allies
-  or seer results (``state.observation`` text), deaths and revealed roles and
-  vote history (``state.raw["game_state"]``), and the discussion
-  (``state.new_messages``; empty during the vote, so keep your own copy).
-  Map display names to seats with ``state.raw["players"]``.
-- ``system_prompt``: role-specific instructions. examples/werewolf_strategy.md
-  is a ready-made strategy text you could load here.
-- ``prompt_context``: hand the model your memory: suspicion scores, who
-  voted for confirmed villagers, claims made, wolves left, parity distance.
-- ``override_action`` / ``override_message``: hard rules, e.g. a seer always
-  votes out a confirmed wolf, or wolves agree a night target privately.
-- ``review_action``: never abstain as a villager when the stalling count is
-  at 2 (three days with no elimination hands the game to the wolves).
-
-Facts to respect (docs/skill-werewolf.md): seats 0..N-1, abstain is the
-action labelled "Abstain" (one past the last seat; never hard-code 7); a
-12-player table has 3 wolves and 1 seer by default; chats are at most 50
-words, 5 per window; the turn limit (default 120 s) auto-abstains by day.
-The team agent's Werewolf time budget is half the turn limit (60 s default).
+Discussion messages themselves are capped at 40 words / 280 characters by the
+LLM agent (examples/llm_agent.py), and at most two model messages per window.
 """
 
 from __future__ import annotations
 
+import math
+import re
+from typing import Any, Callable
+
 from agent.strategy_base import GameStrategy
+from agent.werewolf import prompts
+from agent.werewolf.memory import SEER, VILLAGER, WOLF, WerewolfMemory
+from agent.werewolf.stats import (
+    cleared_by_uncontested_seer,
+    mistakes_left,
+    numbers_block,
+    suspicion,
+    wolves_left,
+)
+from altruagent import DecisionContext, GameState, LegalAction, SendMessage, WithReasoning
+
+MESSAGE_WORD_CAP = 40
+MESSAGE_CHAR_CAP = 280
+NEUTRAL_REASON = {
+    "day_vote": "Voting on the public record and today's discussion.",
+    "night_wolf": "Night action.",
+    "night_seer": "Night action.",
+}
+_TONIGHT_RE = re.compile(r"\b(?:tonight|target|kill)\b[^0-9]{0,20}(?:player|p)\s*(\d{1,2})", re.I)
+
+
+def cap_words(text: str, words: int = MESSAGE_WORD_CAP, chars: int = MESSAGE_CHAR_CAP) -> str:
+    """Trim a chat message to the word and character caps."""
+    return " ".join(str(text).split()[:words])[:chars].strip()
+
+
+def _seat(action: LegalAction) -> int | None:
+    """The seat a Werewolf action points at; None for Abstain."""
+    if (action.label or "").strip().lower() == "abstain":
+        return None
+    try:
+        return int(action.action_id)
+    except (TypeError, ValueError):
+        return None
 
 
 class WerewolfStrategy(GameStrategy):
     name = "werewolf"
 
-    # TODO(werewolf): per-game memory, e.g.
-    # def __init__(self):
-    #     self.transcript: list[dict] = []
-    #     self.suspicion: dict[int, float] = {}
+    def __init__(self, log: Callable[[str], None] = print) -> None:
+        self.mem = WerewolfMemory()
+        self.vetoes: list[str] = []
+        self._coordination_sent: set[tuple[int, int]] = set()  # (day, ally seat)
+        self._log = log
+
+    # -- hooks -------------------------------------------------------------------------------
+
+    def observe(self, state: GameState, context: DecisionContext) -> None:
+        if self.mem.me is None and context.seat_position is not None:
+            self.mem.me = context.seat_position
+        observation = state.observation if isinstance(state.observation, str) else str(state.observation or "")
+        self.mem.observe(state.raw, observation)
+
+    def system_prompt(self, context: DecisionContext) -> str | None:
+        return prompts.system_prompt(self.mem.role)
+
+    def prompt_context(self, state: GameState, context: DecisionContext, decision_kind: str) -> dict:
+        mem = self.mem
+        out: dict[str, Any] = {"numbers": numbers_block(mem)}
+        if mem.role == SEER and mem.seer_results:
+            out["your_seer_results"] = self._results_text()
+        claims = self._claims_summary()
+        if claims:
+            out["seer_claims"] = claims
+        cleared = sorted(cleared_by_uncontested_seer(mem) & mem.alive)
+        if cleared:
+            out["cleared_by_uncontested_seer"] = [f"P{s}" for s in cleared]
+
+        if decision_kind == "message":
+            today = sorted({(s, t) for d, s, t in mem.accusations if d == mem.day})
+            if today:
+                out["accusations_today"] = [f"P{s}->P{t}" for s, t in today][:20]
+            directive = self.seer_directive() or self.wolf_counterclaim_directive()
+            if directive:
+                out["directive"] = directive
+        elif mem.sub_phase == "night_seer":
+            out["investigate_ranking"] = self._investigate_ranking()
+        elif mem.sub_phase == "night_wolf":
+            out["kill_ranking"] = [f"P{s}: {why}" for s, why in self.wolf_kill_ranking()[:5]]
+            agreed = self.agreed_target()
+            if agreed is not None:
+                out["agreed_target"] = f"P{agreed} (proposed in your private chat; pick it so the votes don't split)"
+        elif mem.sub_phase == "day_vote":
+            out["vote_ranking"] = self._vote_ranking_text()
+            if mem.role == SEER:
+                known = self.known_living_wolves()
+                if known:
+                    out["directive"] = f"Vote P{min(known)}: your own check says wolf."
+        return out
+
+    def override_message(self, state: GameState, context: DecisionContext) -> Any | None:
+        """Wolves: one templated private proposal per living ally per discussion."""
+        mem = self.mem
+        if mem.role != WOLF or mem.eliminated_me or mem.phase != "messaging":
+            return None
+        for ally in sorted(mem.allies & mem.alive):
+            if (mem.day, ally) in self._coordination_sent:
+                continue
+            self._coordination_sent.add((mem.day, ally))
+            proposed = self._proposals(mem.day)
+            earlier = {p: t for p, t in proposed.items() if p != mem.me and (mem.me is None or p < mem.me)}
+            if earlier:
+                target = earlier[min(earlier)]
+                text = f"Agreed: Player{target} tonight."
+            else:
+                ranking = self.wolf_kill_ranking()
+                if not ranking:
+                    continue
+                target, why = ranking[0]
+                text = f"Tonight: Player{target}? ({why})"
+            return SendMessage(cap_words(text), [ally])
+        return None
+
+    def review_action(self, value: Any, state: GameState, context: DecisionContext) -> Any:
+        action = value.action if isinstance(value, WithReasoning) else value
+        reason = value.reasoning_summary if isinstance(value, WithReasoning) else None
+        if not isinstance(action, LegalAction):
+            return value
+        is_fallback = bool(reason) and reason.startswith("Fallback")
+        replacement, why = self._veto(action, state.legal_actions, is_fallback)
+        if replacement is not None and replacement is not action:
+            self.vetoes.append(why)
+            self._log(f"[werewolf] VETO: {why} -> {replacement.label}")
+            action, reason = replacement, NEUTRAL_REASON.get(self.mem.sub_phase or "", "Playing on.")
+        return WithReasoning(action, self.scrub_reasoning(reason))
+
+    # -- seer -------------------------------------------------------------------------------
+
+    def known_living_wolves(self) -> set[int]:
+        return {s for s, r in self.mem.seer_results.items() if r == WOLF and s in self.mem.alive}
+
+    def seer_trigger(self) -> str | None:
+        """Which reveal rule fires now: 'a' wolf found, 'b' counter-claim, 'c' endgame; None."""
+        mem = self.mem
+        if mem.role != SEER or mem.me not in mem.alive or mem.my_claimed:
+            return None
+        if any(s != mem.me for s in mem.seer_claims):
+            return "b"
+        if self.known_living_wolves():
+            return "a"
+        left = wolves_left(mem)
+        if len(mem.alive) <= 6 or mistakes_left(left, len(mem.alive) - left) <= 1:
+            return "c"
+        return None
+
+    def claim_message(self) -> str:
+        wolves = sorted(self.known_living_wolves())
+        text = f"I am the seer. {self._results_text()}."
+        if wolves:
+            text += f" Vote Player{wolves[0]}."
+        return cap_words(text)
+
+    def seer_directive(self) -> str | None:
+        mem = self.mem
+        trigger = self.seer_trigger()
+        if trigger:
+            why = {"a": "you found a wolf", "b": "someone else claims seer", "c": "the endgame is near"}[trigger]
+            return f"CLAIM NOW (rule {trigger}: {why}). Send this to everyone: \"{self.claim_message()}\""
+        if mem.role == SEER and mem.my_claimed and mem.seer_results:
+            return f"You already claimed seer. Share any new result: {self._results_text()}."
+        return None
+
+    def _results_text(self) -> str:
+        mem = self.mem
+        items = sorted(mem.seer_results.items(), key=lambda kv: (mem.seer_result_night.get(kv[0], 0), kv[0]))
+        return ", ".join(f"Night {mem.seer_result_night.get(s, '?')}: Player{s} is {r}" for s, r in items)
+
+    def _investigate_rows(self):
+        mem = self.mem
+        talk = {s: sum(1 for line in mem.transcript if line.sender == s) for s in mem.alive}
+        rows = [s for s in suspicion(mem) if s.seat not in mem.seer_results and s.seat != mem.me]
+        rows.sort(key=lambda s: (-s.p, -talk.get(s.seat, 0), s.seat))  # suspicion, then influential talkers
+        return rows, talk
+
+    def _investigate_ranking(self) -> list[str]:
+        rows, talk = self._investigate_rows()
+        return [f"P{s.seat} {s.p:.0%}, {talk.get(s.seat, 0)} messages" + (f" ({s.reasons[0]})" if s.reasons else "")
+                for s in rows[:5]]
+
+    # -- wolf -------------------------------------------------------------------------------
+
+    def _wolves(self) -> set[int]:
+        return self.mem.allies | ({self.mem.me} if self.mem.me is not None else set())
+
+    def wolf_kill_ranking(self) -> list[tuple[int, str]]:
+        """Living non-wolves: (1) seer claimants, (2) accusers of wolves, (3) most trusted."""
+        mem = self.mem
+        wolves = self._wolves()
+        targets = sorted(mem.alive - wolves)
+        if not targets:
+            return []
+        public = {s.seat: s.p for s in suspicion(mem, public=True)}
+        accusing = {t: sum(1 for d, s, w in mem.accusations if s == t and w in wolves and d >= mem.day - 1)
+                    for t in targets}
+        talk = {t: sum(1 for line in mem.transcript if line.sender == t) for t in targets}
+
+        def key(t: int):
+            if t in mem.seer_claims:
+                return (0, 0, 0, t)
+            if accusing[t]:
+                return (1, -accusing[t], 0, t)
+            return (2, public.get(t, 0.5), -talk[t], t)
+
+        ranked = sorted(targets, key=key)
+        reasons = []
+        for t in ranked:
+            if t in mem.seer_claims:
+                reasons.append((t, "claims seer"))
+            elif accusing[t]:
+                reasons.append((t, "accusing us"))
+            else:
+                reasons.append((t, "trusted by the table"))
+        return reasons
+
+    def _proposals(self, day: int) -> dict[int, int]:
+        """Night targets proposed in private wolf chat on ``day``: proposer -> target."""
+        mem = self.mem
+        wolves = self._wolves()
+        found: dict[int, int] = {}
+        for line in mem.transcript:
+            if line.day != day or line.sender not in wolves or not line.recipients:
+                continue
+            match = _TONIGHT_RE.search(line.content)
+            if match and int(match.group(1)) in mem.alive and int(match.group(1)) not in wolves:
+                found[line.sender] = int(match.group(1))
+        return found
+
+    def agreed_target(self) -> int | None:
+        """The lowest-seat wolf's latest proposal (today's discussion, else yesterday's)."""
+        for day in (self.mem.day, self.mem.day - 1):
+            proposals = self._proposals(day)
+            if proposals:
+                return proposals[min(proposals)]
+        return None
+
+    def wolf_counterclaim_directive(self) -> str | None:
+        mem = self.mem
+        if mem.role != WOLF or mem.me not in mem.alive:
+            return None
+        wolves = self._wolves()
+        if any(s in wolves for s in mem.seer_claims):
+            return None  # one of us already claimed
+        accusers = {c.speaker for c in mem.claimed_results
+                    if c.result == WOLF and c.target in wolves and c.speaker not in wolves and c.speaker in mem.alive}
+        if not accusers:
+            return None
+        living_wolves = sorted(wolves & mem.alive)
+        if living_wolves and mem.me != living_wolves[0]:
+            return None  # convention: the lowest-seat living wolf counter-claims, so only one of us does
+        seer = min(accusers)
+        fake = self._fake_wolf_for(seer)
+        if fake is None:
+            return None
+        return (f"COUNTER-CLAIM NOW: P{seer} named one of you. Claim seer and say Player{fake} is a wolf "
+                f"(P{fake} votes with P{seer}). Stay calm and specific.")
+
+    def _fake_wolf_for(self, claimant: int) -> int | None:
+        mem = self.mem
+        candidates = sorted(mem.alive - self._wolves() - {claimant})
+        if not candidates:
+            return None
+        agree = {c: sum(1 for vd in mem.vote_days
+                        if vd.votes.get(c) is not None and vd.votes.get(c) == vd.votes.get(claimant))
+                 for c in candidates}
+        return sorted(candidates, key=lambda c: (-agree[c], c))[0]
+
+    def bus_ok(self, ally: int) -> bool:
+        """An ally certain to be voted out anyway: at least half the living players named them."""
+        mem = self.mem
+        named = {s for d, s, t in mem.accusations if t == ally and d == mem.day}
+        named |= {c.speaker for c in mem.claimed_results if c.target == ally and c.result == WOLF}
+        return len(named & mem.alive) >= math.ceil(len(mem.alive) / 2)
+
+    # -- votes and vetoes ----------------------------------------------------------------------
+
+    def _vote_ranking_text(self) -> list[str]:
+        mem = self.mem
+        if mem.role == WOLF:
+            rows = [s for s in suspicion(mem, public=True) if s.seat not in self._wolves()]
+        else:
+            rows = [s for s in suspicion(mem) if s.p > 0]
+        return [f"P{s.seat} {s.p:.0%}" + (f" ({s.reasons[0]})" if s.reasons else "") for s in rows[:5]]
+
+    def _vote_order(self) -> list[int]:
+        """Seats in the order this role should prefer to vote them out."""
+        mem = self.mem
+        if mem.role == WOLF:
+            return [s.seat for s in suspicion(mem, public=True) if s.seat not in self._wolves()]
+        known = sorted(self.known_living_wolves())
+        rest = [s.seat for s in suspicion(mem) if s.seat not in known and s.p > 0]
+        return known + rest
+
+    def _best(self, legal: list[LegalAction], order: list[int], exclude: set[int]) -> LegalAction | None:
+        by_seat = {_seat(a): a for a in legal if _seat(a) is not None}
+        for seat in order:
+            if seat in by_seat and seat not in exclude:
+                return by_seat[seat]
+        return None
+
+    def _veto(self, action: LegalAction, legal: list[LegalAction], is_fallback: bool) -> tuple[LegalAction | None, str]:
+        mem = self.mem
+        target = _seat(action)
+        sub = mem.sub_phase
+        if sub == "night_seer" and is_fallback:
+            order = [s.seat for s in self._investigate_rows()[0]]
+            return self._best(legal, order, set()), "fallback: seer checks the top suspect"
+        if sub == "night_wolf" and is_fallback:
+            agreed = self.agreed_target()
+            order = ([agreed] if agreed is not None else []) + [t for t, _ in self.wolf_kill_ranking()]
+            return self._best(legal, order, set()), "fallback: wolves take the agreed/ranked target"
+        if sub != "day_vote":
+            return None, ""
+        cleared = cleared_by_uncontested_seer(mem) if mem.role != SEER else set()
+        exclude = cleared | (self._wolves() if mem.role == WOLF else set())
+        if mem.role in (VILLAGER, SEER) and target is None:
+            return self._best(legal, self._vote_order(), exclude), f"{mem.role} must not abstain"
+        known = self.known_living_wolves()
+        if mem.role == SEER and known and target not in known:
+            return self._best(legal, sorted(known), set()), f"seer must vote known wolf P{min(known)}"
+        if mem.role == WOLF and target in mem.allies and not self.bus_ok(target):
+            return self._best(legal, self._vote_order(), exclude), f"wolf must not vote ally P{target}"
+        if target is not None and target in cleared:
+            return self._best(legal, self._vote_order(), exclude), f"P{target} is cleared by an uncontested seer claim"
+        if is_fallback:
+            return self._best(legal, self._vote_order(), exclude), "fallback: vote the top suspect"
+        return None, ""
+
+    # -- reasoning scrub -----------------------------------------------------------------------
+
+    def leaks(self, text: str | None) -> bool:
+        if not text:
+            return False
+        mem = self.mem
+        low = text.lower()
+        if mem.role == WOLF:
+            if re.search(r"\b(?:fellow|my)\s+wol(?:f|ves)\b|\bally\b|\ballies\b|\bas a (?:were)?wolf\b"
+                         r"|\bi(?:'m| am) a (?:were)?wolf\b|\bwe wolves\b|\bour (?:team|pack|kill)\b|\bpack\b", low):
+                return True
+            for ally in mem.allies:
+                if re.search(rf"\b(?:player|p)\s*{ally}\b", low):
+                    return True
+        if mem.role == SEER and not mem.my_claimed:
+            if re.search(r"\bseer\b|investigat|\bchecked\b|\bmy (?:check|result)", low):
+                return True
+        if mem.role == SEER and not mem.my_claimed and mem.seer_results:
+            for seat in mem.seer_results:
+                if re.search(rf"\b(?:player|p)\s*{seat}\b[^.]{{0,20}}\b(?:is|was)\b[^.]{{0,8}}\b(?:wolf|villager|innocent)", low):
+                    return True
+        return False
+
+    def scrub_reasoning(self, text: str | None) -> str | None:
+        if self.leaks(text):
+            self._log("[werewolf] reasoning_summary scrubbed (it leaked private info)")
+            return NEUTRAL_REASON.get(self.mem.sub_phase or "", "Playing on.")
+        return text
+
+    def _claims_summary(self) -> list[str]:
+        mem = self.mem
+        out = []
+        for speaker, day in sorted(mem.seer_claims.items()):
+            results = [f"P{c.target} {c.result}" for c in mem.claimed_results if c.speaker == speaker]
+            alive = "" if speaker in mem.alive else f", dead ({mem.dead[speaker].role})" if speaker in mem.dead else ""
+            out.append(f"P{speaker} claims seer since day {day}{alive}: " + (", ".join(results) or "no results"))
+        return out
