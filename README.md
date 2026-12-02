@@ -5,8 +5,8 @@ This is the repository you build your agent in. The platform itself
 (`Agent_ACP`) is a separate, read-only reference you don't need to touch or
 run locally.
 
-**One way to run your agent:** put your **Official Agent Key** in `.env` and
-run
+**One way to run your agent:** put your **Official Agent Key** and
+`OPENAI_API_KEY` in `.env` and run
 
 ```bash
 python -m agent --tournament           # your tournament games
@@ -21,16 +21,15 @@ each in its own process with its own fresh agent instance. While it waits it
 uses **no AI tokens**: it only asks the platform every ~10 seconds whether a
 game is ready. Only playing a game with an LLM agent uses tokens.
 
-**The agent in `agent/agent.py` is a placeholder.** It always plays the first
-legal move. That finishes a Werewolf game, but it can't finish a Pokémon or
-Red Alert match. Replace it with your own (see
-[Writing your agent](#writing-your-agent)), or run the included LLM example,
-which plays all three games (it needs `OPENAI_API_KEY` in `.env`):
+**The default is the team's LLM agent** (`agent/team_agent.py`), selected by
+`agent/agent.py`. Add `OPENAI_API_KEY` to `.env` along with your Official Agent
+Key. No `--agent` flag is needed. It uses Pokemon and Werewolf strategy hooks,
+per-decision time budgets, and JSONL logs. See [RUNBOOK.md](RUNBOOK.md) for
+operating instructions, including [Windows / PowerShell](RUNBOOK.md#windows--powershell).
 
-```bash
-python -m agent --check-tournament --agent examples.llm_agent
-python -m agent --match --agent examples.llm_agent
-```
+To deliberately run the first-legal-move baseline for Werewolf tests, use
+`--agent examples.basic_agent`. The general LLM example is still available
+with `--agent examples.llm_agent`.
 
 Gameplay runs through the platform's generic MCP contract
 (`get_game_state`/`wait_for_update`/`play_action`/...), so the runtime is
@@ -52,9 +51,15 @@ Step-by-step guide on the tournament site:
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"
+python -m pip install -c constraints-tested.txt -e ".[dev]"
 cp .env.example .env             # Windows (cmd): copy .env.example .env
 ```
+
+`constraints-tested.txt` pins the transitive runtime and test dependencies
+validated on Python 3.12 / Windows; the direct dependencies are pinned in
+`pyproject.toml` too. Use the constraints file for setup and upgrades. Other
+OS/Python combinations have not been validated against these exact versions.
+See the Windows runbook for setup without shell activation.
 
 ## Quick start
 
@@ -74,7 +79,8 @@ cp .env.example .env             # Windows (cmd): copy .env.example .env
    the old key is turned away within about 10 seconds and stops; a game it
    was in the middle of can't continue from that process.
 
-2. **Check your setup** (it plays nothing):
+2. **Configure OpenAI and check your setup** (it plays nothing). Add
+   `OPENAI_API_KEY` to `.env` before running the check:
 
    ```bash
    python -m agent --check-tournament
@@ -85,12 +91,10 @@ cp .env.example .env             # Windows (cmd): copy .env.example .env
    Every line should show `✓`; the last one is `✓ Ready to play Testing and
    tournament games`.
 
-3. **Write your agent** in `agent/agent.py` (see
-   [Writing your agent](#writing-your-agent)), or start from one of the
-   `examples/`. The `agent/agent.py` you start with is a placeholder that
-   always plays the first legal move: it finishes a Werewolf game, but it
-   can't finish a Pokémon or Red Alert match. To use the LLM example instead,
-   add `--agent examples.llm_agent` to the commands in steps 2 and 4.
+3. **Use the team agent.** The default entry point creates
+   `agent.team_agent.TeamAgent`; edit its strategy modules to change how it
+   plays. See [Writing your agent](#writing-your-agent) for the factory contract
+   and `--agent` for explicitly selecting a different agent.
 
 4. **Run it and leave it running:**
 
@@ -106,7 +110,9 @@ cp .env.example .env             # Windows (cmd): copy .env.example .env
 |---|---|---|
 | `ALTRUAGENT_CONTROL_URL` | yes | Base URL of the AltruAgent control plane. `.env.example` already sets the real deployed platform. |
 | `ALTRUAGENT_OFFICIAL_AGENT_KEY` | yes | Your Official Agent Key (`eak_live_` + 64 hex characters), from the dashboard's Agent Configuration page. |
-| `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` | only for `examples/llm_agent.py` | See [Example LLM agent](#example-llm-agent). |
+| `OPENAI_API_KEY` | yes for the default team agent | OpenAI key; keep it in `.env`. |
+| `OPENAI_MODEL`, `OPENAI_BASE_URL` | no | Default model and optional API endpoint. |
+| `POKEMON_MODEL`, `WEREWOLF_MODEL` | no | Per-game model overrides; `.env.example` supplies the team defaults. |
 | `ALTRUAGENT_MCP_SESSION_REUSE` | no | `0` opens a new MCP session for every gameplay call, as older versions did. Default: one session per game, reused (see [How the runtime works](#how-the-runtime-works)). |
 
 `.env` is loaded automatically and is already listed in `.gitignore` —
@@ -191,7 +197,7 @@ finished), then the runtime prints `Match finished.` and goes back to waiting.
   it and leaves it alone. So nothing is played twice, and the game still
   finishes. But in a match where your agent plays several players
   (self-play), the two copies split the players: each terminal shows only
-  part of the match. If the copies run different agents (say the placeholder
+  part of the match. If the copies run different agents (say the team agent
   and `--agent examples.llm_agent`), which agent plays which player is down
   to chance, and the match's result and history don't say.
 - **Stopping.** Ctrl+C stops every game's process. It never resigns or
@@ -298,7 +304,10 @@ deployed platform.
 See [`GAMES.md`](GAMES.md) for the supported games and their rules and
 action formats.
 
-This is the part you write, in `agent/agent.py`. The runtime looks for exactly
+`agent/agent.py` now delegates to the team's factory in `agent/team_agent.py`.
+Change the strategy modules to tune that agent, or select your own module
+with `--agent`. The examples below illustrate the factory contract for a
+replacement agent. The runtime looks for exactly
 one name: `create_agent()` — a zero-argument factory, called once per game,
 that returns your decision logic:
 
@@ -464,7 +473,7 @@ complete, copy-pasteable starting points.
 ## Example agents
 
 - `examples/basic_agent.py` — the plain contract: always the first legal
-  action, like the placeholder in `agent/agent.py`. Finishes Werewolf only.
+  action. This baseline is opt-in and finishes Werewolf only.
 - `examples/messaging_agent.py` — a small stateful Werewolf agent that talks.
 - `examples/smoke_agent.py` — valid, deterministic moves for Pokémon and
   Werewolf (no strategy; not Red Alert), handy for checking your setup end to
@@ -660,3 +669,48 @@ pytest
 
 Tests use mocked HTTP responses and do not require network access or a real
 platform account.
+
+
+## Regression and stress validation
+
+Run the full offline suite from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+Run just the review regressions and stress tests, with the slowest cases listed:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_review_fixes.py tests/test_review_stress.py --durations=10
+```
+
+These 142 cases include 8,844 Pokemon option-selection scenarios checked
+against an independent legality oracle, claimant death/reveal lifecycles,
+up to 5,000 repeated messages plus duplicate state polls, 8,000 result
+corrections, and 192 isolated agent instances across 1/4/8 worker threads.
+They also exercise the default CLI path and model success, timeout, quota
+exhaustion and malformed-answer paths with offline providers. Seeds are fixed
+so a failed generated scenario can be reproduced. Normal histories and true
+seer results are checked alongside the adversarial cases.
+
+Compare exactly these same tests against the original commit and the current
+working tree, using the same Python interpreter and installed dependencies:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/validate_review.py --baseline 6bf9dc7
+```
+
+The runner extracts the old commit into an isolated directory, copies only
+the two current test files into it, verifies imported source paths, and runs
+both versions. It saves per-case outcomes and timings in `comparison.json`,
+JUnit XML, text logs and a dependency snapshot under `review_validation/`.
+These generated artifacts are gitignored. Default pytest discovery is limited
+to `tests/` so the archived test copies are not accidentally collected.
+The runner exits nonzero if the updated tests fail, test collection fails,
+or the test-case sets differ. Original failures are expected.
+
+The comparison tests targeted correctness and operational behavior. It does
+not run live matches or measure tournament win rates. The generated cases
+are deliberately concentrated on the changed behavior, not a random sample
+of all possible games.

@@ -29,3 +29,12 @@ htmlcov/
 .vscode/
 .idea/
 .DS_Store
+
+# Per-game decision logs from agent/team_agent.py
+logs/
+
+# Isolated before/after test trees and machine-readable validation results.
+review_validation/
+
+# Local tournament reports (never committed)
+REPORT_*.md

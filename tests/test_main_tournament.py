@@ -44,6 +44,7 @@ def env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ALTRUAGENT_OFFICIAL_AGENT_KEY", KEY)
     monkeypatch.setenv("ALTRUAGENT_CONTROL_URL", "https://control.example.test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-cli-openai-key")
 
 
 def _install(monkeypatch, official=None, *, supervisor=None):
