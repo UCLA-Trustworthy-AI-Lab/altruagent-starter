@@ -31,6 +31,7 @@ LR_BANDWAGON_ON_VILLAGER = 1.3  # voted out a villager without having accused th
 LR_SILENT_DAY = 1.1  # per silent discussion, day 2 onward
 
 P_MIN, P_MAX = 0.02, 0.95
+FLAT_SPREAD = 0.05  # suspicions this close together are "no evidence yet", not a ranking
 STALL_LIMIT = 3  # days in a row with no elimination -> wolves win
 
 
@@ -106,6 +107,7 @@ class Suspect:
     seat: int
     p: float
     reasons: list[str]
+    known: bool = False  # certain (our own role knowledge or seer check), not an estimate
 
 
 def _logit(p: float) -> float:
@@ -222,8 +224,32 @@ def suspicion(mem: WerewolfMemory, *, public: bool = False) -> list[Suspect]:
     for seat, role in known.items():
         if seat in living:
             out.append(Suspect(seat, 1.0 if role == WOLF else 0.0,
-                               ["your own seer check" if seat in mem.seer_results else "known"]))
-    return sorted(out, key=lambda x: (-x.p, x.seat))
+                               ["your own seer check" if seat in mem.seer_results else "known"], known=True))
+    # ties (e.g. everyone at the base rate on day 1) go in a seeded random order, never by seat
+    return sorted(out, key=lambda x: (-round(x.p, 6), mem.tie(x.seat)))
+
+
+def is_flat(suspects: list[Suspect]) -> bool:
+    """True when the estimated suspicions are all within FLAT_SPREAD: no real evidence yet."""
+    estimated = [s.p for s in suspects if not s.known]
+    return len(estimated) < 2 or max(estimated) - min(estimated) <= FLAT_SPREAD
+
+
+def no_evidence_text(suspects: list[Suspect]) -> str:
+    estimated = [s.p for s in suspects if not s.known]
+    rate = sum(estimated) / len(estimated) if estimated else 0.0
+    return f"No evidence yet: everyone is at the base rate (~{rate:.0%})"
+
+
+def suspects_text(suspects: list[Suspect], top: int = 3) -> str:
+    """Top suspects, or the no-evidence line when the estimates are flat (known wolves always shown)."""
+    if not is_flat(suspects):
+        return "Top suspects: " + _format_suspects(suspects, top)
+    known = [s for s in suspects if s.known and s.p >= 1.0]
+    text = no_evidence_text(suspects)
+    if known:
+        text = "Known: " + _format_suspects(known, top) + "; others: " + text[0].lower() + text[1:]
+    return text
 
 
 def wolves_left_public(mem: WerewolfMemory) -> int:
@@ -255,11 +281,13 @@ def numbers_block(mem: WerewolfMemory, *, top: int = 3) -> str:
     if mem.role == WOLF:
         view = suspicion(mem, public=True)
         me = next((s for s in view if s.seat == mem.me), None)
-        parts.append("How the village likely sees it: " + _format_suspects([s for s in view if s.seat != mem.me], top))
+        others = [s for s in view if s.seat != mem.me]
+        seen = no_evidence_text(others) if is_flat(others) else _format_suspects(others, top)
+        parts.append("How the village likely sees it: " + seen)
         if me is not None:
             parts.append(f"Suspicion on you: {me.p:.0%}")
     else:
-        parts.append("Top suspects: " + _format_suspects(suspicion(mem), top))
+        parts.append(suspects_text(suspicion(mem), top))
     return " | ".join(parts)
 
 
