@@ -134,6 +134,21 @@ class WerewolfMemory:
     def lines_on(self, day: int) -> list[ChatLine]:
         return [line for line in self.transcript if line.day == day]
 
+    def unrefuted_seer_claimants(self) -> set[int]:
+        """Keep living claimants and dead seers; a revealed non-seer is disproven."""
+        return {s for s in self.seer_claims if s not in self.dead or self.dead[s].role == SEER}
+
+    def latest_claimed_results(self) -> list[ClaimedResult]:
+        """One current verdict per speaker/target; later corrections supersede earlier claims.
+
+        The original claims and transcript remain available for auditing, but
+        repeating a result (even on another day) supplies no additional evidence.
+        """
+        latest: dict[tuple[int, int], ClaimedResult] = {}
+        for claim in self.claimed_results:
+            latest[claim.speaker, claim.target] = claim
+        return list(latest.values())
+
     # -- update --------------------------------------------------------------------------------
 
     def observe(self, raw: dict, observation: str | None) -> None:

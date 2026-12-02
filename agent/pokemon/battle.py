@@ -12,6 +12,7 @@ to pick replacements for vetoed or timed-out choices; the model decides.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import product
 
 from agent.pokemon.calc import (
     FAKE_OUT,
@@ -341,23 +342,25 @@ def best_payload(tables: list[list[Row]], *, exclude: dict[int, set] | None = No
     """
     exclude = exclude or {}
     keep = keep or {}
-    chosen: list[Row] = []
-    for slot, rows in enumerate(tables):
-        if slot in keep:
-            kind = keep[slot].get("type", "move")
-            chosen.append(Row(slot, -1, dict(keep[slot]), "", 0, kind))
-            continue
-        options = [r for r in rows if r.key not in exclude.get(slot, set())]
-        pick = None
-        for row in options or rows:
-            if chosen and row.kind == "switch" and chosen[0].kind == "switch" \
-                    and row.payload.get("species") == chosen[0].payload.get("species"):
+
+    def options(slot: int, *, preserve: bool, filter_rows: bool) -> list[dict]:
+        if preserve and slot in keep:
+            return [keep[slot]]
+        rows = tables[slot] if slot < len(tables) else []
+        if not rows:
+            return [{"type": "pass"}]
+        return [r.payload for r in rows if not filter_rows or r.key not in exclude.get(slot, set())]
+
+    # Consider both slots before committing to either choice. In particular, a
+    # preserved slot_1 switch reserves its destination before slot_0 is repaired.
+    # A strategic exclusion may be relaxed when necessary, but game rules may not.
+    for preserve, filter_rows in ((True, True), (True, False), (False, True), (False, False)):
+        for first, second in product(options(0, preserve=preserve, filter_rows=filter_rows),
+                                     options(1, preserve=preserve, filter_rows=filter_rows)):
+            if first.get("type") == second.get("type") == "switch" \
+                    and to_id(first.get("species")) == to_id(second.get("species")):
                 continue
-            if chosen and row.kind == "pass" and chosen[0].kind == "pass" and any(r.kind != "pass" for r in rows):
+            if first.get("type") == second.get("type") == "pass":
                 continue
-            pick = row
-            break
-        chosen.append(pick or (rows[0] if rows else Row(slot, 0, {"type": "pass"}, "", 0, "pass")))
-    while len(chosen) < 2:
-        chosen.append(Row(len(chosen), 0, {"type": "pass"}, "", 0, "pass"))
-    return {"type": "doubles_turn", "slot_0": dict(chosen[0].payload), "slot_1": dict(chosen[1].payload)}
+            return {"type": "doubles_turn", "slot_0": dict(first), "slot_1": dict(second)}
+    raise ValueError("No legal pair of doubles choices is available")

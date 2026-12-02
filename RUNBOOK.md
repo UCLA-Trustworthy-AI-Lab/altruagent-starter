@@ -1,6 +1,12 @@
 # RUNBOOK: tournament day (2026-12-02)
 
-Code freeze: `main` as pushed on 2026-12-01. Don't change code on tournament day.
+Run the reviewed, tested revision. Avoid changing code during a live tournament.
+The default command now runs the team agent; `--agent agent.team_agent` remains
+an equivalent explicit choice.
+
+Windows users: follow [Windows / PowerShell](#windows--powershell) below.
+Sections 1-7 use macOS shell commands; the game, billing and recovery guidance
+also applies to Windows.
 
 ## 1. Pre-flight checklist (about 30 min before)
 
@@ -160,3 +166,110 @@ and the agent also reads the battle clock from the state.
 - Stop only when the dashboard shows no game in progress: Ctrl+C **terminates** any running game worker.
   Then press Ctrl+C once in the runtime terminal.
 - `python scripts/summarize_logs.py` (no `--last`) summarizes every game for the report.
+
+
+## Windows / PowerShell
+
+Run these commands from the cloned repository (the folder containing
+`pyproject.toml`). Use Python 3.12 to match the tested dependency environment.
+No activation or PowerShell execution-policy change is needed.
+
+### Setup and pre-flight
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -c constraints-tested.txt -e ".[dev]"
+if (-not (Test-Path -LiteralPath .env)) {
+    Copy-Item -LiteralPath .env.example -Destination .env
+}
+```
+
+Edit `.env` locally and fill in `ALTRUAGENT_OFFICIAL_AGENT_KEY` and
+`OPENAI_API_KEY`. Keep the control URL from `.env.example`. Never paste keys
+into terminal commands or logs. Keep an existing `.env` when updating code.
+
+Run the offline suite, then the read-only platform check:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m agent --check-tournament
+```
+
+The check requires valid keys and network access, but plays no games and makes
+no model completion calls. Check registration for both games and OpenAI credit
+as described in section 1. Check disk space with:
+
+```powershell
+Get-PSDrive -PSProvider FileSystem
+```
+
+Before starting, find any existing runtime:
+
+```powershell
+Get-CimInstance Win32_Process |
+    Where-Object { $_.Name -match '^python(w)?\.exe$' -and $_.CommandLine -match '-m\s+agent' } |
+    Select-Object ProcessId, CommandLine
+```
+
+Stop the old runtime with Ctrl+C in its terminal before launching another.
+Keep the laptop plugged in, its lid open, and sleep disabled while plugged in
+in Windows power settings. Restore your usual sleep setting after the event.
+
+### Start and recover
+
+```powershell
+.\.venv\Scripts\python.exe -m agent --tournament
+```
+
+For Testing-page games, use `--match`; to intentionally play both kinds, use
+`--tournament --match` in one process. The custom team agent is the default.
+Leave this terminal open throughout the event.
+
+If the Werewolf tournament turn limit differs from 120 seconds, set it in the
+same PowerShell terminal before launching (example: 90 seconds):
+
+```powershell
+$env:WEREWOLF_TURN_SECONDS = "90"
+.\.venv\Scripts\python.exe -m agent --tournament
+```
+
+After a crash or reconnecting Wi-Fi, rerun the same launch command promptly.
+An initial `seat_busy` can last about 35 seconds while the previous lease
+expires; let the runtime retry. Do not launch a second copy to bypass it.
+
+### Watch logs in a second terminal
+
+From the repository folder:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/summarize_logs.py --last
+```
+
+To refresh the summary every 15 seconds (Ctrl+C stops this display only):
+
+```powershell
+while ($true) {
+    Clear-Host
+    .\.venv\Scripts\python.exe scripts/summarize_logs.py --last
+    Start-Sleep -Seconds 15
+}
+```
+
+To follow the newest existing game log:
+
+```powershell
+$latestLog = Get-ChildItem -LiteralPath .\logs -Filter *.jsonl -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($null -eq $latestLog) {
+    Write-Host "No game log yet. Try again after the first decision."
+} else {
+    Get-Content -LiteralPath $latestLog.FullName -Tail 20 -Wait
+}
+```
+
+Rerun the log command when a new match begins. After the dashboard shows no
+game in progress, stop the runtime with Ctrl+C and summarize all matches:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/summarize_logs.py
+```

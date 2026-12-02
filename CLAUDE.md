@@ -119,4 +119,32 @@ Only one runtime per Official Agent Key can run at a time.
     No secret is in git history.
   - `RUNBOOK.md`: tournament-day commands, healthy output, live log watching, crash recovery, turn limit,
     pre-flight checklist.
-- **Next:** tournament day: follow `RUNBOOK.md`. No code changes.
+- 2026-12-01 **review fixes and setup** (branch `fix/strategy-guards-and-setup`):
+  - Pokemon repair checks both slots together, including preserved switches; never returns duplicate
+    switch destinations or two passes. Added forced-switch and veto-repair regressions.
+  - Werewolf ignores disproven seer claimants in clearances and suspicion. A revealed real seer's
+    results remain usable. Repeated claims count once per speaker/target; the latest verdict wins,
+    with the full claim history retained for auditing.
+  - `agent/agent.py` now creates the custom TeamAgent by default. Offline runtime tests explicitly
+    select `examples.basic_agent`; default-factory tests cover fresh instances and missing keys.
+  - Direct dependencies and `constraints-tested.txt` pin the validated runtime/test versions;
+    installation with constraints and `pip check` passed on Python 3.12 / Windows. Package discovery
+    includes the example modules imported by the default team agent.
+  - README, CLI help and RUNBOOK document the default and Windows PowerShell setup, launch,
+    monitoring and recovery. All PowerShell code blocks pass the PowerShell parser.
+  - Full validation: **985 passed**, 84 existing MCP deprecation warnings. No live platform or
+    paid-model calls were made; no merge to main was performed.
+- 2026-12-01 **expanded offline stress validation**:
+  - Added `tests/test_review_stress.py`: 128 new cases; 142 cases with the review regressions.
+    Coverage includes 8,844 Pokemon choice scenarios with independent legality checks, 96
+    Werewolf reveal-order simulations, up to 5,000 repeated messages with 20 duplicate polls,
+    8,000 claim corrections, 192 factory instances with 1/4/8 threads, and model failure paths.
+  - `scripts/validate_review.py` runs identical tests against isolated baseline `6bf9dc7` and
+    current source, verifying imports and recording per-case outcomes/timings, XML and dependencies.
+    Baseline: 16 passed / 126 failed. Updated: 142 passed / 0 failed. No pass-to-fail regressions.
+  - Generated archives/results live under gitignored `review_validation/`; pytest defaults to
+    `tests/` to avoid collecting archived copies. README documents both validation commands.
+  - Full suite: **1113 passed**, 84 existing MCP deprecation warnings, 48.07 seconds. All
+    validation was offline; these deliberately targeted cases do not measure tournament win rate.
+- **Next:** configure credentials locally, run `python -m agent --check-tournament`, then follow
+  `RUNBOOK.md` for tournament operation.

@@ -302,7 +302,7 @@ def test_concurrent_renewal_and_regrant_share_one_session():
 
 def _run_worker(official, run_game_fn, **kwargs):
     return run_tournament_worker(
-        TournamentWorkerInput("seat-1", "match-1", "pokemon_vgc_doubles_draft", "agent.agent:create_agent", EXEC_A),
+        TournamentWorkerInput("seat-1", "match-1", "pokemon_vgc_doubles_draft", "examples.basic_agent:create_agent", EXEC_A),
         official_factory=lambda: official, run_game_fn=run_game_fn, **kwargs,
     )
 

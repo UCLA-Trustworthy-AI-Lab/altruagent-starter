@@ -179,7 +179,8 @@ def suspicion(mem: WerewolfMemory, *, public: bool = False) -> list[Suspect]:
     if public:
         hidden_wolves = wolves_left_public(mem)
 
-    seer_claimants = set(mem.seer_claims)
+    seer_claimants = mem.unrefuted_seer_claimants()
+    claims = mem.latest_claimed_results()
     contested = len(seer_claimants) > 1
     dead_role = {s: d.role for s, d in mem.dead.items()}
     discussion_days = _completed_discussion_days(mem)
@@ -205,8 +206,9 @@ def suspicion(mem: WerewolfMemory, *, public: bool = False) -> list[Suspect]:
         for wolf in {t for (d, s, t) in mem.accusations
                      if s == seat and dead_role.get(t) == WOLF and d <= mem.dead[t].day}:
             factors.append((LR_ACCUSED_WOLF_BEFORE_REVEAL, f"accused P{wolf} before they were revealed a wolf"))
-        for claim in mem.claimed_results:
-            if claim.target == seat and claim.result == WOLF and claim.speaker != seat:
+        for claim in claims:
+            if claim.target == seat and claim.result == WOLF and claim.speaker != seat \
+                    and claim.speaker in seer_claimants:
                 ratio = LR_NAMED_WOLF_BY_CONTESTED_SEER if contested else LR_NAMED_WOLF_BY_SOLE_SEER
                 factors.append((ratio, f"named a wolf by seer claimant P{claim.speaker}"))
         if seat in seer_claimants and contested:
@@ -260,10 +262,11 @@ def wolves_left_public(mem: WerewolfMemory) -> int:
 
 def cleared_by_uncontested_seer(mem: WerewolfMemory) -> set[int]:
     """Players a single, uncontested seer claimant has called villager."""
-    if len(mem.seer_claims) != 1:
+    claimants = mem.unrefuted_seer_claimants()
+    if len(claimants) != 1:
         return set()
-    (claimant,) = mem.seer_claims
-    return {c.target for c in mem.claimed_results if c.speaker == claimant and c.result == VILLAGER}
+    (claimant,) = claimants
+    return {c.target for c in mem.latest_claimed_results() if c.speaker == claimant and c.result == VILLAGER}
 
 
 # -- the numbers block ---------------------------------------------------------------------------

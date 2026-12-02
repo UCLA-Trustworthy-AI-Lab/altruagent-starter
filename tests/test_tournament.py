@@ -62,7 +62,8 @@ from test_official import Backend as OfficialBackend
 from test_official import assignment as official_assignment
 from test_supervisor import FakeProcessFactory
 
-SPEC = "agent.agent:create_agent"
+# Runtime tests use an explicit offline baseline, independent of the LLM default.
+SPEC = "examples.basic_agent:create_agent"
 EXEC = "exec-" + "q" * 40
 NOW = datetime(2026, 10, 16, 15, 0, 0, tzinfo=timezone.utc)
 
