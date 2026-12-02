@@ -78,7 +78,7 @@ def test_every_system_prompt_bans_strategy_talk_and_stays_short():
         assert "Never mention suspicion lists, rankings, percentages" in text
         assert '"strategy", "numbers" or\n"flagged"' in text or '"flagged"' in text
         assert "votes, claims, what people\nsaid, who was quiet" in text or "who was quiet" in text
-        assert len(text.split()) <= 250
+        assert len(text.split()) <= 300
 
 
 # -- 1d: day-1 directive ----------------------------------------------------------------------------

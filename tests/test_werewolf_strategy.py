@@ -160,7 +160,7 @@ def test_seer_rule_a_fires_once_a_wolf_is_found():
     strat = observed(raw_state(3, role="SEER", investigations=[(7, "wolf")], phase="messaging", sub_phase="day_vote"))
     assert strat.seer_trigger() == "a"
     directive = strat.prompt_context(state(raw_state(3, role="SEER", investigations=[(7, "wolf")])), ctx(3), "message")["directive"]
-    assert "CLAIM NOW" in directive and "Player7 is wolf" in directive and "Vote Player7" in directive
+    assert "CLAIM NOW" in directive and "Night 1: Player7 = WOLF" in directive and "Please vote Player7 today" in directive
     assert len(strat.claim_message().split()) <= 40
 
 
