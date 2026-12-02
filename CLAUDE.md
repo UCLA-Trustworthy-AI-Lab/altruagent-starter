@@ -52,7 +52,7 @@
 - **Abstain by label:** it's the action labelled `Abstain`, never a hard-coded seat number.
 - Scoring: village win +1 / loss 0; wolf win +2 / loss -1; dead players still score.
 - **Seer reveal rule:** claim (a) right after finding a wolf, (b) when someone else claims seer, or
-  (c) at ≤ 6 alive or mistakes_left ≤ 1. Simulation over 50k games, village win rate:
+  (c) at ≤ 5 alive, or mistakes_left ≤ 1 from day 3 on. Simulation over 50k games, village win rate:
   - never reveal: 23.2%
   - reveal on day 1: 25.2%
   - reveal once a wolf is found: **36.4%**
@@ -119,4 +119,20 @@ Only one runtime per Official Agent Key can run at a time.
     No secret is in git history.
   - `RUNBOOK.md`: tournament-day commands, healthy output, live log watching, crash recovery, turn limit,
     pre-flight checklist.
-- **Next:** tournament day: follow `RUNBOOK.md`. No code changes.
+- 2026-12-02 **ww-tone** (Werewolf tone, low-risk, merged before the tournament):
+  - Prompts (each ≤ 300 words with COMMON): calm, factual chat; at most one accusation per window with a
+    concrete reason; quote exact words; correct a misquote of us once. Villager: an accusation alone is no
+    reason to vote; misquotes, over-defending and overreacting are suspicious. Seer: plain villager talk
+    before claiming. Wolf: match the table's length and tone, answer accusations once, never invent quotes.
+  - Tone guard in `review_message` (`tone_reason`, regenerated once): all-caps words ("= WOLF" in results
+    allowed), more than one "!", 2+ players named as suspects, a quote that appears nowhere in the chat,
+    a second accusation in one window, a wolf attacking an ally's accuser.
+  - Context: `your_exact_words_today`, `patterns_today` (over-defending, misquotes), wolf `table_style`
+    (median message length), villager vote `note` when accused.
+  - Seer claim: "I am the seer. Night 1: PlayerX = WOLF, .... Please vote PlayerX today. If PlayerX flips
+    villager, vote me out tomorrow." Rule (c) is now ≤ 5 alive, or mistakes_left ≤ 1 and day ≥ 3.
+  - A claimed seer who is counter-claimed or accused gets a "challenged" directive and, after the model's
+    two chats, one code-written factual third chat (asks for night-by-night results, cites a flip that
+    contradicts the rival's result or vote). The 2-chat cap lives in `examples/`, so it can't be raised.
+  - `tests/test_ww_tone.py` (32 tests); 1003 passed; `--check-tournament` 6/6.
+- **Next:** tournament day: follow `RUNBOOK.md`. No further code changes.

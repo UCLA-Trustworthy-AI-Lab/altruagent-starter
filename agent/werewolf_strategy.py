@@ -16,7 +16,12 @@ options and vetoes clearly self-harmful votes.
   hinting at allies, vouching for an ally, or revealing its role; the seer
   mentioning seer information before the reveal rule says to claim). The
   team agent then regenerates it once; ``safe_message`` is the last resort.
-  Code-written private wolf coordination is exempt.
+  Code-written private wolf coordination is exempt. The same hook is the tone
+  guard (``tone_reason``): all-caps words, more than one "!", 2+ players named
+  as suspects, a quote nobody said, a second accusation in one window, a wolf
+  attacking an ally's accuser.
+- A claimed seer who is challenged may send a third, code-written factual reply
+  in that window (``seer_challenge_reply``), after the model's two chats.
 - ``review_action``: vetoes (a villager/seer abstaining; the seer not voting a
   known living wolf; a wolf voting an ally outside the bus condition; a vote
   for a player cleared by an uncontested seer claim), a better choice when the
@@ -42,6 +47,7 @@ from agent.werewolf.memory import (
     _DEFEND_WORDS,
     _NEGATION_RE,
     _SEAT_RE,
+    _SEER_CLAIM_RE,
     SEER,
     VILLAGER,
     WOLF,
@@ -75,6 +81,9 @@ _SELF_WOLF_RE = re.compile(r"\b(?:i\s*am|i'm|im)\s+(?:a\s+|the\s+)?(?:were)?wolf
 _SEER_TALK_RE = re.compile(r"\bseer\b|investigat|\bchecked\b|\bmy\s+(?:checks?|results?|visions?)\b|\binspected\b")
 _AGREED_RE = re.compile(r"\bagreed:\s*(?:player|p)\s*(\d{1,2})\b", re.I)
 NIGHT_REASON = "Night action."
+_CAPS_OK = {"OK"}
+_QUOTE_RE = re.compile(r"[\"\u201c\u201d]([^\"\u201c\u201d]{3,200})[\"\u201c\u201d]")
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,\n]+")
 _TONIGHT_RE = re.compile(r"\b(?:tonight|target|kill|agreed)\b[^0-9]{0,20}(?:player|p)\s*(\d{1,2})", re.I)
 
 
@@ -109,6 +118,42 @@ def cap_words(text: str, words: int = MESSAGE_WORD_CAP, chars: int = MESSAGE_CHA
     return " ".join(str(text).split()[:words])[:chars].strip()
 
 
+def _norm(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9= ]+", " ", text.lower()).split())
+
+
+def caps_words(text: str) -> list[str]:
+    """All-caps words (2+ letters). "= WOLF" in a seer result is allowed, so is "OK"."""
+    out = []
+    for m in re.finditer(r"\b[A-Z]{2,}\b", text):
+        word = m.group(0)
+        if word in _CAPS_OK or (word == "WOLF" and re.search(r"=\s*$", text[:m.start()])):
+            continue
+        out.append(word)
+    return out
+
+
+def suspects_named(text: str, me: int | None = None) -> set[int]:
+    """Seats named as suspects: in a clause with an accusing word and no negation."""
+    seats: set[int] = set()
+    for sentence in re.split(r"[.!?;\n]+", text):
+        hits = [c for c in _CLAUSE_SPLIT_RE.split(sentence)
+                if _ACCUSE_WORDS.search(c) and not _NEGATION_RE.search(c)]
+        if not hits:
+            continue
+        found = {int(x) for c in hits for x in _SEAT_RE.findall(c)}
+        strong = any(_ACCUSE_WORDS.search(re.sub(r"\bvote\b", "", c, flags=re.I)) for c in hits)
+        if not found and strong and not _NEGATION_RE.search(sentence):  # "P4 is pushing hard, that's suspicious"
+            found = {int(x) for x in _SEAT_RE.findall(sentence)}
+        seats |= found
+    return seats - ({me} if me is not None else set())
+
+
+def quotes_in(text: str) -> list[str]:
+    """Quoted fragments of 2+ words."""
+    return [q.strip() for q in _QUOTE_RE.findall(text) if len(q.split()) >= 2]
+
+
 def _seat(action: LegalAction) -> int | None:
     """The seat a Werewolf action points at; None for Abstain."""
     if (action.label or "").strip().lower() == "abstain":
@@ -131,6 +176,9 @@ class WerewolfStrategy(GameStrategy):
         self.events: list[str] = []
         self._seeded = False
         self.rng = random.Random(0)
+        self._said: list[tuple[int, str]] = []  # (day, text) of our public chats that passed the guard
+        self._pushed: dict[int, set[int]] = {}  # day -> players our passed public chats accused
+        self._challenge_replied: set[int] = set()  # days the seer's challenge reply went out
 
     # -- hooks -------------------------------------------------------------------------------
 
@@ -167,6 +215,20 @@ class WerewolfStrategy(GameStrategy):
             directive = self.seer_directive() or self.wolf_counterclaim_directive() or self.day1_directive()
             if directive:
                 out["directive"] = directive
+            mine = self.my_words_today()
+            if mine:
+                out["your_exact_words_today"] = mine[-3:]
+            pushed = self.my_pushes_today()
+            if pushed and not (mem.role == SEER and mem.my_claimed):
+                out["tone"] = (f"You already accused P{min(pushed)} today: no new accusation this discussion, "
+                               "and don't repeat it without new evidence.")
+            patterns = self.patterns_today()
+            if patterns:
+                out["patterns_today"] = patterns
+            if mem.role == WOLF:
+                typical = self.typical_length()
+                if typical:
+                    out["table_style"] = f"Others' messages run about {typical} words; stay at or under that."
         elif mem.sub_phase == "night_seer":
             out["investigate_ranking"] = self._investigate_ranking()
         elif mem.sub_phase == "night_wolf":
@@ -182,6 +244,10 @@ class WerewolfStrategy(GameStrategy):
                     out["agreed_target"] = f"P{agreed} (proposed in your private chat; pick it so the votes don't split)"
         elif mem.sub_phase == "day_vote":
             out["vote_ranking"] = self._vote_ranking_text()
+            accusers = sorted({s for d, s, t in mem.accusations if t == mem.me and d == mem.day and s != mem.me})
+            if mem.role == VILLAGER and accusers:
+                out["note"] = (", ".join(f"P{a}" for a in accusers) + " accused you today. That alone is not a "
+                               "reason to vote them; vote on the rest of the record.")
             if mem.role == SEER:
                 known = self.known_living_wolves()
                 if known:
@@ -189,8 +255,18 @@ class WerewolfStrategy(GameStrategy):
         return out
 
     def override_message(self, state: GameState, context: DecisionContext) -> Any | None:
-        """Wolves: one templated private proposal per living ally per discussion."""
+        """Wolves: one templated private proposal per living ally per discussion. A challenged,
+        claimed seer: one factual reply after the model's two chats (the third in the window)."""
         mem = self.mem
+        if mem.role == SEER and not mem.eliminated_me and mem.phase == "messaging":
+            reply = self.seer_challenge_reply()
+            if reply is not None:
+                self._challenge_replied.add(mem.day)
+                self._said.append((mem.day, reply))
+                self.events.append("SEER_CHALLENGE_REPLY")
+                self._log(f"[werewolf] seer challenge reply: {reply!r}")
+                return SendMessage(reply)
+            return None
         if mem.role != WOLF or mem.eliminated_me or mem.phase != "messaging":
             return None
         for ally in sorted(mem.allies & mem.alive):
@@ -249,7 +325,106 @@ class WerewolfStrategy(GameStrategy):
         if self.mem.role == WOLF and recipients and set(recipients) <= self.mem.allies:
             return None  # a private word with an ally can mention the pack
         content = getattr(message, "content", "") or ""
-        return self.message_leak_reason(content) or self.day1_crowd_reason(content)
+        problem = self.message_leak_reason(content) or self.day1_crowd_reason(content) or self.tone_reason(content)
+        if problem is None:
+            self._said.append((self.mem.day, content))
+            pushed = suspects_named(content, self.mem.me)
+            if pushed:
+                self._pushed.setdefault(self.mem.day, set()).update(pushed)
+        return problem
+
+    # -- tone guard ----------------------------------------------------------------------------
+
+    def tone_reason(self, text: str) -> str | None:
+        """Why a public chat breaks the calm, factual tone, or None. The team agent regenerates once."""
+        mem = self.mem
+        caps = caps_words(text)
+        if caps:
+            return f"it shouts with all-caps words ({caps[0]}); write calmly in normal case"
+        if text.count("!") > 1:
+            return 'it uses more than one "!"; keep it calm'
+        seer_claim = bool(_SEER_CLAIM_RE.search(text))
+        claimed_seer = mem.role == SEER and (mem.my_claimed or self.seer_trigger() is not None)
+        named = suspects_named(text, mem.me)
+        if len(named) >= 2 and not (claimed_seer and self.seer_challenged()):
+            return "it names two or more players as suspects; accuse at most one, with a concrete reason"
+        invented = self.invented_quote(text)
+        if invented:
+            return f'it quotes "{invented}", which nobody said; quote exact words or don\'t quote'
+        if named and not claimed_seer and not seer_claim:
+            earlier = self.my_pushes_today()
+            if earlier:
+                again = named & earlier
+                if again:
+                    return (f"you already accused P{min(again)} this discussion; don't repeat the push "
+                            "without new evidence")
+                return f"you already accused P{min(earlier)} this discussion; one accusation per discussion"
+        if mem.role == WOLF and named and not seer_claim:
+            accused_me = {s for d, s, t in mem.accusations if d == mem.day and t == mem.me}
+            ally_accusers = {s for d, s, t in mem.accusations if d == mem.day and t in mem.allies} - accused_me
+            hit = named & ally_accusers
+            if hit:
+                return f"it attacks P{min(hit)} for accusing someone else; don't attack another player's accuser"
+        return None
+
+    def my_pushes_today(self) -> set[int]:
+        mem = self.mem
+        found = {t for d, s, t in mem.accusations if d == mem.day and s == mem.me}
+        return found | self._pushed.get(mem.day, set())
+
+    def my_words_today(self) -> list[str]:
+        mem = self.mem
+        lines = [line.content for line in mem.transcript if line.sender == mem.me and line.day == mem.day
+                 and not line.recipients]
+        for day, text in self._said:
+            if day == mem.day and text not in lines:
+                lines.append(text)
+        return lines
+
+    def _said_anywhere(self, fragment: str) -> bool:
+        needle = _norm(fragment)
+        if not needle:
+            return True
+        texts = [line.content for line in self.mem.transcript] + [t for _, t in self._said]
+        if self.mem.role == SEER and self.mem.seer_results:
+            texts.append(self.claim_message())  # the model may wrap the prepared claim in quotes
+        return any(needle in _norm(t) for t in texts)
+
+    def invented_quote(self, text: str) -> str | None:
+        """The first quoted fragment that appears nowhere in the chat, or None."""
+        return next((q for q in quotes_in(text) if not self._said_anywhere(q)), None)
+
+    def typical_length(self) -> int | None:
+        """Median word count of other players' public messages (today, else all game)."""
+        mem = self.mem
+        lines = [line for line in mem.transcript if line.sender != mem.me and not line.recipients]
+        today = [line for line in lines if line.day == mem.day]
+        pool = today if len(today) >= 3 else lines
+        if len(pool) < 3:
+            return None
+        counts = sorted(len(line.content.split()) for line in pool)
+        return counts[len(counts) // 2]
+
+    def patterns_today(self) -> list[str]:
+        """Visible patterns worth a look: over-defending one player, quoting words nobody said."""
+        mem = self.mem
+        out = []
+        pairs: dict[tuple[int, int], int] = {}
+        for d, s, t in mem.defenses:
+            if d == mem.day and s != mem.me:
+                pairs[(s, t)] = pairs.get((s, t), 0) + 1
+        for (s, t), n in sorted(pairs.items()):
+            if n >= 2:
+                out.append(f"P{s} defended P{t} {n} times today")
+        for line in mem.lines_on(mem.day):
+            if line.sender == mem.me or line.recipients:
+                continue
+            earlier = [x.content for x in mem.transcript if x.seq < line.seq] + [t for _, t in self._said]
+            for q in quotes_in(line.content):
+                if not any(_norm(q) in _norm(t) for t in earlier):
+                    out.append(f'P{line.sender} quoted "{cap_words(q, 12)}", which nobody said earlier')
+                    break
+        return out[:4]
 
     def rewrite_message(self, message: Any, state: GameState, context: DecisionContext) -> Any | None:
         """Cut robotic sentences (suspicion lists, rankings, percentages, "strategy", "numbers",
@@ -356,15 +531,20 @@ class WerewolfStrategy(GameStrategy):
         if self.known_living_wolves():
             return "a"
         left = wolves_left(mem)
-        if len(mem.alive) <= 6 or mistakes_left(left, len(mem.alive) - left) <= 1:
+        if len(mem.alive) <= 5 or (mistakes_left(left, len(mem.alive) - left) <= 1 and mem.day >= 3):
             return "c"
         return None
 
     def claim_message(self) -> str:
+        """One calm claim: every result by night, one vote request, and the pledge."""
         wolves = sorted(self.known_living_wolves())
-        text = f"I am the seer. {self._results_text()}."
+        parts = [f"I am the seer. {self._results_text()}."]
         if wolves:
-            text += f" Vote Player{wolves[0]}."
+            w = wolves[0]
+            parts += [f"Please vote Player{w} today.", f"If Player{w} flips villager, vote me out tomorrow."]
+        text = " ".join(parts)
+        if len(text.split()) > MESSAGE_WORD_CAP and wolves:
+            text = " ".join(parts[:2])  # many results: keep them all and the vote request, drop the pledge
         return cap_words(text)
 
     def seer_directive(self) -> str | None:
@@ -373,14 +553,80 @@ class WerewolfStrategy(GameStrategy):
         if trigger:
             why = {"a": "you found a wolf", "b": "someone else claims seer", "c": "the endgame is near"}[trigger]
             return f"CLAIM NOW (rule {trigger}: {why}). Send this to everyone: \"{self.claim_message()}\""
+        if mem.role == SEER and mem.my_claimed and self.seer_challenged():
+            rivals = self._counterclaimants()
+            facts = self.challenge_facts()
+            return ("You are challenged. Answer with facts only, calmly: "
+                    + (f"ask P{min(rivals)} for their results night by night; " if rivals else "")
+                    + (f"point out: {facts[0]}; " if facts else "")
+                    + f"restate {self._results_text()}. Up to 3 messages this discussion, each under 40 words.")
         if mem.role == SEER and mem.my_claimed and mem.seer_results:
             return f"You already claimed seer. Share any new result: {self._results_text()}."
         return None
 
+    def _counterclaimants(self) -> set[int]:
+        mem = self.mem
+        return {s for s in mem.seer_claims if s != mem.me and s in mem.alive}
+
+    def seer_challenged(self) -> bool:
+        """We claimed seer and someone else claims seer, or someone accuses us today."""
+        mem = self.mem
+        if mem.role != SEER or not mem.my_claimed or mem.me not in mem.alive:
+            return False
+        if self._counterclaimants():
+            return True
+        return any(d == mem.day and t == mem.me and s != mem.me for d, s, t in mem.accusations)
+
+    def challenge_facts(self) -> list[str]:
+        """Results or votes by the other claimants (else our accusers) that contradict revealed roles."""
+        mem = self.mem
+        others = self._counterclaimants() or {s for d, s, t in mem.accusations
+                                              if d == mem.day and t == mem.me and s != mem.me}
+        facts = []
+        for c in mem.claimed_results:
+            death = mem.dead.get(c.target)
+            if c.speaker in others and death and death.role in (WOLF, VILLAGER, SEER):
+                revealed = WOLF if death.role == WOLF else VILLAGER
+                if revealed != c.result:
+                    shown = "WOLF" if c.result == WOLF else "villager"
+                    facts.append(f"Player{c.speaker} said Player{c.target} = {shown}, "
+                                 f"but Player{c.target} flipped {death.role}")
+        for vd in mem.vote_days:
+            out = vd.eliminated
+            if out is None or out not in mem.dead or mem.dead[out].role == WOLF:
+                continue
+            for voter in sorted(others):
+                if vd.votes.get(voter) == out:
+                    facts.append(f"Player{voter} voted out Player{out}, who flipped {mem.dead[out].role}")
+        return facts
+
+    def seer_challenge_reply(self) -> str | None:
+        """The third chat of a challenged, claimed seer: only after two of ours today, once a day."""
+        mem = self.mem
+        if mem.day in self._challenge_replied or not self.seer_challenged():
+            return None
+        if len(self.my_words_today()) != 2:
+            return None
+        rivals = sorted(self._counterclaimants())
+        facts = self.challenge_facts()
+        parts = []
+        if rivals:
+            parts.append(f"Player{rivals[0]}, please give your results night by night.")
+        if facts:
+            parts.append(facts[0] + ".")
+        parts.append(f"Mine: {self._results_text()}.")
+        wolves = sorted(self.known_living_wolves())
+        if wolves and not facts:
+            parts.append(f"If Player{wolves[0]} flips villager, vote me out tomorrow.")
+        while len(" ".join(parts).split()) > MESSAGE_WORD_CAP and len(parts) > 1:
+            parts.pop(0)  # our own results come last and are kept
+        return cap_words(" ".join(parts))
+
     def _results_text(self) -> str:
         mem = self.mem
         items = sorted(mem.seer_results.items(), key=lambda kv: (mem.seer_result_night.get(kv[0], 0), kv[0]))
-        return ", ".join(f"Night {mem.seer_result_night.get(s, '?')}: Player{s} is {r}" for s, r in items)
+        return ", ".join(f"Night {mem.seer_result_night.get(s, '?')}: Player{s} = "
+                         f"{'WOLF' if r == WOLF else 'villager'}" for s, r in items)
 
     def _investigate_rows(self):
         """Unchecked players: suspicion (ignored when flat), then influence (messages + accusations
