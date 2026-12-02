@@ -369,7 +369,22 @@ def test_pokemon_normal_doubles_move():
     }
     assert provider.prompt()["slots"][0]["options"][1]["move_id"] == "flareblitz"
 
+def test_pokemon_rockslide_uses_only_legal_target_without_retry():
+    provider = FakeProvider(
+        _answer(slot_0={"option": 0, "target": 2},
+                slot_1={"option": 0, "target": None})
+    )
+    legal = _doubles([_move("rockslide", [0])], [PASS])
 
+    decision = _agent(provider).choose_action(_state(legal), POKEMON)
+
+    assert decision.action["slot_0"] == {
+        "type": "move",
+        "move_id": "rockslide",
+        "target": 0,
+    }
+    assert len(provider.calls) == 1
+    
 def test_pokemon_target_must_be_legal_and_targetless_moves_omit_it():
     provider = FakeProvider(
         _answer(slot_0={"option": 0, "target": 2}, slot_1={"option": 0, "target": None}),

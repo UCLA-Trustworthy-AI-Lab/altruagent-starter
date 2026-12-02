@@ -111,6 +111,8 @@ def doubles_choice(action: LegalAction, state: GameState) -> Choice:
             return {"type": "switch", "species": option["species"]}
         choice = {"type": "move", "move_id": option["move_id"]}
         targets = option.get("targets") or []
+        if len(targets) == 1:
+            target = targets[0]
         if targets:
             if isinstance(target, bool) or target not in targets:
                 raise InvalidChoice(
