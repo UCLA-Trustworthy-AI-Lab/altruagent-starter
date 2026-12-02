@@ -73,6 +73,8 @@ _WOLF_ALLY_HINT_RE = re.compile(
 )
 _SELF_WOLF_RE = re.compile(r"\b(?:i\s*am|i'm|im)\s+(?:a\s+|the\s+)?(?:were)?wolf\b|\bas\s+a\s+(?:were)?wolf\b")
 _SEER_TALK_RE = re.compile(r"\bseer\b|investigat|\bchecked\b|\bmy\s+(?:checks?|results?|visions?)\b|\binspected\b")
+_AGREED_RE = re.compile(r"\bagreed:\s*(?:player|p)\s*(\d{1,2})\b", re.I)
+NIGHT_REASON = "Night action."
 _TONIGHT_RE = re.compile(r"\b(?:tonight|target|kill|agreed)\b[^0-9]{0,20}(?:player|p)\s*(\d{1,2})", re.I)
 
 
@@ -124,6 +126,7 @@ class WerewolfStrategy(GameStrategy):
         self.mem = WerewolfMemory()
         self.vetoes: list[str] = []
         self._coordination_sent: set[tuple[int, int]] = set()  # (day, ally seat)
+        self._agreed_sent: dict[int, int] = {}  # day -> target of an "Agreed: PlayerN." we sent
         self._log = log
         self.events: list[str] = []
         self._seeded = False
@@ -168,9 +171,15 @@ class WerewolfStrategy(GameStrategy):
             out["investigate_ranking"] = self._investigate_ranking()
         elif mem.sub_phase == "night_wolf":
             out["kill_ranking"] = [f"P{s}: {why}" for s, why in self.wolf_kill_ranking()[:5]]
-            agreed = self.agreed_target()
-            if agreed is not None:
-                out["agreed_target"] = f"P{agreed} (proposed in your private chat; pick it so the votes don't split)"
+            settled = self.agreed_with_allies()
+            if settled is not None and self._legal_seat(state.legal_actions, settled) is not None:
+                # first in the block, so the model reads it before anything else
+                out = {"agreed_with_allies": f"Agreed with allies: Player{settled} (ties go to the lower seat, "
+                                             "so stick to it)", **out}
+            else:
+                agreed = self.agreed_target()
+                if agreed is not None:
+                    out["agreed_target"] = f"P{agreed} (proposed in your private chat; pick it so the votes don't split)"
         elif mem.sub_phase == "day_vote":
             out["vote_ranking"] = self._vote_ranking_text()
             if mem.role == SEER:
@@ -193,6 +202,7 @@ class WerewolfStrategy(GameStrategy):
             if earlier:
                 target = earlier[min(earlier)]
                 text = f"Agreed: Player{target}."
+                self._agreed_sent[mem.day] = target
             else:
                 ranking = self.wolf_kill_ranking()
                 if not ranking:
@@ -208,13 +218,31 @@ class WerewolfStrategy(GameStrategy):
         if not isinstance(action, LegalAction):
             return value
         is_fallback = bool(reason) and reason.startswith("Fallback")
-        replacement, why = self._veto(action, state.legal_actions, is_fallback)
+        replacement, why = self._agreed_kill_veto(action, state.legal_actions)
+        if replacement is None:
+            replacement, why = self._veto(action, state.legal_actions, is_fallback)
         if replacement is not None and replacement is not action:
             self.vetoes.append(why)
             self.events.append(f"VETO: {why}")
             self._log(f"[werewolf] VETO: {why} -> {replacement.label}")
             action, reason = replacement, NEUTRAL_REASON.get(self.mem.sub_phase or "", "Playing on.")
+        if self.mem.sub_phase in ("night_wolf", "night_seer"):
+            return WithReasoning(action, NIGHT_REASON)  # night actions never explain themselves
         return WithReasoning(action, self.scrub_reasoning(reason))
+
+    def _agreed_kill_veto(self, action: LegalAction, legal: list[LegalAction]) -> tuple[LegalAction | None, str]:
+        """Night kill: replace a different target with the one agreed with allies, while it's legal."""
+        if self.mem.role != WOLF or self.mem.sub_phase != "night_wolf":
+            return None, ""
+        settled = self.agreed_with_allies()
+        agreed_action = self._legal_seat(legal, settled) if settled is not None else None
+        if agreed_action is None or _seat(action) == settled:
+            return None, ""
+        return agreed_action, f"wolf kill must be P{settled}, agreed with allies (model picked {action.label})"
+
+    @staticmethod
+    def _legal_seat(legal: list[LegalAction], seat: int) -> LegalAction | None:
+        return next((a for a in legal if _seat(a) == seat), None)
 
     def review_message(self, message: Any, state: GameState, context: DecisionContext) -> str | None:
         recipients = getattr(message, "recipients", None) or []
@@ -228,8 +256,14 @@ class WerewolfStrategy(GameStrategy):
         "flagged") from a public chat. Returns the rewritten ``SendMessage``, or None to keep it."""
         recipients = list(getattr(message, "recipients", None) or [])
         if recipients and self.mem.role == WOLF and set(recipients) <= self.mem.allies:
-            return None
+            return None  # wolf-to-ally coordination is the only private chat
         content = getattr(message, "content", "") or ""
+        if recipients:
+            self.events.append(f"MESSAGE_BROADCAST: private recipients {recipients} rewritten to everyone")
+            self._log(f"[werewolf] private chat to {recipients} rewritten as a broadcast")
+            recipients = []
+            if not _ROBOTIC_RE.search(content):
+                return SendMessage(content, [])
         if not _ROBOTIC_RE.search(content):
             return None
         kept = [part for part in re.split(r"(?<=[.!?])\s+", content.strip()) if part and not _ROBOTIC_RE.search(part)]
@@ -238,7 +272,7 @@ class WerewolfStrategy(GameStrategy):
             text = self.light_line()
         self.events.append("MESSAGE_REWRITTEN: robotic wording")
         self._log(f"[werewolf] robotic chat rewritten: {content!r} -> {text!r}")
-        return SendMessage(cap_words(text), recipients) if recipients else SendMessage(cap_words(text))
+        return SendMessage(cap_words(text), recipients)
 
     def _someone(self) -> int | None:
         """A random living player to address (not us, not an ally)."""
@@ -422,6 +456,25 @@ class WerewolfStrategy(GameStrategy):
             proposals = self._proposals(day)
             if proposals:
                 return proposals[min(proposals)]
+        return None
+
+    def agreed_with_allies(self) -> int | None:
+        """The target settled by an "Agreed: PlayerN." private wolf message we sent or received
+        (today's discussion, else yesterday's), if that player is alive and not a wolf."""
+        mem = self.mem
+        wolves = self._wolves()
+        for day in (mem.day, mem.day - 1):
+            found = None
+            for line in mem.transcript:
+                if line.day != day or line.sender not in wolves or not line.recipients:
+                    continue
+                match = _AGREED_RE.search(line.content)
+                if match:
+                    found = int(match.group(1))
+            if found is None:
+                found = self._agreed_sent.get(day)
+            if found is not None and found in mem.alive and found not in wolves:
+                return found
         return None
 
     def wolf_counterclaim_directive(self) -> str | None:

@@ -25,7 +25,8 @@
 | `analysis/werewolf_seer_sim.py` | Seer reveal-timing simulation |
 | `docs/` | Platform docs (skill-*.md): the source of truth for rules |
 | `examples/` | Course starter code. **Don't edit.** |
-| `REPORT_steps_3_4.md` | Running report of the strategy work (untracked) |
+| `REPORT_steps_3_4.md` | Running report of the strategy work (gitignored) |
+| `RUNBOOK.md` | Tournament-day commands, checklist and crash recovery |
 
 ## Game facts and limits
 **Pokémon**
@@ -64,7 +65,7 @@
 
 ## Config
 - OpenAI only. The key lives in `.env` (gitignored).
-- `POKEMON_MODEL` = gpt-4o-mini; `WEREWOLF_MODEL` = gpt-4.1 (`OPENAI_MODEL` is the default for both).
+- `POKEMON_MODEL` = gpt-4o-mini; `WEREWOLF_MODEL` = gpt-4.1 (pinned in `.env.example`; `OPENAI_MODEL` is the default for both).
 - Timeouts and budgets are in `agent/llm_config.py`, all env-overridable:
   - `LLM_TIMEOUT_DRAFT/POKEMON/WEREWOLF` = 8/12/25 s
   - `LLM_BUDGET_DRAFT/POKEMON/WEREWOLF` = 10/40/60 s
@@ -86,7 +87,7 @@ Only one runtime per Official Agent Key can run at a time.
 - Never edit, print or commit `.env` or any key.
 - Never delete files outside this repo. Never touch iCloud folders (`~/Documents`, `~/Desktop`).
 - Don't edit `examples/`.
-- Every hook must be non-raising and fast (tests check under 0.2 s).
+- Every hook must be non-raising and fast (tests check under 0.2 s). `TeamAgent` must never raise out of a decision.
 - Keep the full test suite green; add tests for each change.
 - Work on a branch. Merge to `main` only when pytest **and** `--check-tournament` pass. Never force-push.
 - At the end of each task, update the status log below.
@@ -101,7 +102,21 @@ Only one runtime per Official Agent Key can run at a time.
   - seer targets by influence; terse wolf coordination
   - Pokémon veto on re-setting active conditions; draft reason trimmed at a word boundary
   - CLAUDE.md
-- **Next:**
-  - final live Testing match (both games) + `summarize_logs.py --last`
-  - Step 7 hardening (timeouts, reconnects, out-of-time paths)
-  - RUNBOOK.md for tournament day
+- 2026-12-01 **hardening** (code freeze; `main` pushed):
+  - Werewolf: the night kill sticks to the target agreed with allies ("Agreed: PlayerN.", sent or received)
+    while it's legal, and a different pick is vetoed and logged. Only wolf-to-ally chat may be private;
+    any other private chat is rewritten as a broadcast. Night actions always say "Night action."
+  - `TeamAgent`: `choose_action`/`choose_message`/`on_action_result` never raise (a raise abandons the
+    match). Errors fall back to a legal move (`CRASH_FALLBACK` in the log) or end the round. Illegal
+    `override_*`/`review_action` output is ignored. An unexpected error in a model call counts as a
+    failed attempt.
+  - The budget now covers the WHOLE decision, including a blocked chat's regeneration. Before, that path
+    could take 2× the budget (96 s seen in a test).
+  - Platform errors: the SDK already handles STALE_STATE, NOT_YOUR_TURN, WRONG_PHASE and
+    PLAYER_ELIMINATED (runner) and 401 (one re-grant and one retry); simulated end to end in
+    `tests/test_hardening.py`, along with worst-case timing per clock.
+  - `.env.example` pins POKEMON_MODEL=gpt-4o-mini, WEREWOLF_MODEL=gpt-4.1. `REPORT_*.md` is gitignored.
+    No secret is in git history.
+  - `RUNBOOK.md`: tournament-day commands, healthy output, live log watching, crash recovery, turn limit,
+    pre-flight checklist.
+- **Next:** tournament day: follow `RUNBOOK.md`. No code changes.

@@ -32,3 +32,6 @@ htmlcov/
 
 # Per-game decision logs from agent/team_agent.py
 logs/
+
+# Local tournament reports (never committed)
+REPORT_*.md

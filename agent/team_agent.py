@@ -45,7 +45,9 @@ from agent.openai_client import LLMError, LLMQuotaExceeded, LLMRateLimited, LLMR
 from agent.pokemon_strategy import PokemonStrategy
 from agent.strategy_base import GameStrategy
 from agent.werewolf_strategy import WerewolfStrategy
-from altruagent import TERMINATE_MESSAGING, DecisionContext, GameState, SendMessage
+from altruagent import TERMINATE_MESSAGING, DecisionContext, GameState, SendMessage, WithReasoning
+from altruagent.models import LegalAction
+from altruagent.runner import _validate_decision, _validate_message_decision
 from examples.llm.base import Choice, InvalidChoice
 from examples.llm.providers import DEFAULT_OPENAI_BASE_URL, ProviderError
 from examples.llm_agent import (
@@ -92,6 +94,7 @@ class TeamAgent(LLMAgent):
         self._meta: dict = {}
         self._retry_note: str | None = None  # extra instruction for a regenerated message
         self._result_logged: set[str] = set()
+        self._decision_started: float | None = None  # the budget covers the WHOLE decision, regenerations included
 
     # -- strategy hooks -----------------------------------------------------------------------
 
@@ -117,33 +120,99 @@ class TeamAgent(LLMAgent):
     def choose_action(self, state: GameState, context: DecisionContext):
         if _is_realtime(state) or (context.game_type or "") in TEAM_GAMES:
             return super().choose_action(state, context)  # real-time games: unchanged, not logged
+        try:
+            value = self._choose_action(state, context)
+            _validate_decision(value, state.legal_actions)
+            return value
+        except Exception as exc:  # noqa: BLE001 - a raise here would abandon the match
+            return self._emergency_action(state, context, exc)
+
+    def choose_message(self, state: GameState, context: DecisionContext):
+        try:
+            value = self._choose_message(state, context)
+            _validate_message_decision(value)
+            return value
+        except Exception as exc:  # noqa: BLE001 - a raise here would abandon the match
+            self._log(f"[team] ERROR in choose_message ({type(exc).__name__}: {exc}); ending the discussion round")
+            self._round_ended = True
+            self._safe_record(state, context, TERMINATE_MESSAGING, f"CRASH_FALLBACK: {type(exc).__name__}: {exc}")
+            return TERMINATE_MESSAGING
+
+    def _emergency_action(self, state: GameState, context: DecisionContext, exc: BaseException) -> Any:
+        """A legal move after an unexpected error: the game's own default (adapter fallback), else the
+        first legal action. Never raises unless there is no legal action at all."""
+        self._log(f"[team] ERROR in choose_action ({type(exc).__name__}: {exc}); playing a default legal action")
+        move: Any = None
+        try:
+            move = self._action_choice(state).fallback()
+            _validate_decision(move, state.legal_actions)
+        except Exception:  # noqa: BLE001
+            plain = [a for a in state.legal_actions if not (isinstance(a.input, dict) and "action" in a.input)]
+            move = (plain or state.legal_actions or [None])[0]
+        if move is None:
+            raise exc  # no legal action exists; nothing we return could be valid
+        game_state = state.raw.get("game_state") if isinstance(state.raw, dict) else None
+        sub = game_state.get("phase") if isinstance(game_state, dict) else None
+        reason = "Night action." if sub in ("night_wolf", "night_seer") else "Playing a default move."
+        value = WithReasoning(move, reason)
+        self._safe_record(state, context, value, f"CRASH_FALLBACK: {type(exc).__name__}: {exc}")
+        return value
+
+    def _safe_record(self, state: GameState, context: DecisionContext, value: Any, event: str) -> None:
+        try:
+            self._meta = {"events": [event], "fallback": True}
+            self._record(state, context, value, self._clock(), source="crash_fallback")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"[team] could not log the crash fallback ({type(exc).__name__})")
+
+    def _choose_action(self, state: GameState, context: DecisionContext):
         self.strategy(context)
         started, self._meta = self._clock(), {}
+        self._decision_started = started
         self._hook("observe", state, context)
         override = self._hook("override_action", state, context)
         if override is not None:
-            self._record(state, context, override, started, source="strategy")
-            return override
+            try:
+                _validate_decision(override, state.legal_actions)
+                self._try_record(state, context, override, started, source="strategy")
+                return override
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"[team] override_action returned an illegal move ({exc}); asking the model")
         value = super().choose_action(state, context)
         reviewed = self._hook("review_action", value, state, context, default=value)
-        value = value if reviewed is None else reviewed  # a hook that forgets to return keeps the move
-        self._record(state, context, value, started)
+        if reviewed is not None and reviewed is not value:  # a hook that forgets to return keeps the move
+            try:
+                _validate_decision(reviewed, state.legal_actions)
+                value = reviewed
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"[team] review_action returned an illegal move ({exc}); keeping the model's move")
+        self._try_record(state, context, value, started)
         return value
 
-    def choose_message(self, state: GameState, context: DecisionContext):
+    def _try_record(self, state: GameState, context: DecisionContext, value: Any, started: float, **kw: Any) -> None:
+        try:
+            self._record(state, context, value, started, **kw)
+        except Exception as exc:  # noqa: BLE001 - logging must never cost a move
+            self._log(f"[team] decision record failed ({type(exc).__name__}: {exc})")
+
+    def _choose_message(self, state: GameState, context: DecisionContext):
         self.strategy(context)
         started, self._meta = self._clock(), {}
+        self._decision_started = started
         self._hook("observe", state, context)
         override = self._hook("override_message", state, context)
+        if override is not None and not isinstance(override, SendMessage) and override is not TERMINATE_MESSAGING:
+            self._log(f"[team] override_message returned {type(override).__name__}; asking the model")
+            override = None
         if override is not None:
-            self._record(state, context, override, started, source="strategy")
+            self._try_record(state, context, override, started, source="strategy")
             return override
         already_ended = self._round_ended and state.state_version == self._round
         value = super().choose_message(state, context)
         value = self._guard_message(value, state, context)
         if already_ended and value is TERMINATE_MESSAGING:
             return value  # the runner re-asks until the window closes: don't log every repeat
-        self._record(state, context, value, started)
+        self._try_record(state, context, value, started)
         return value
 
     def _guard_message(self, value: Any, state: GameState, context: DecisionContext) -> Any:
@@ -194,7 +263,14 @@ class TeamAgent(LLMAgent):
         return rewritten if isinstance(rewritten, SendMessage) else value
 
     def on_action_result(self, result: dict, context: DecisionContext) -> None:
-        """Log the final result when a ``play_action`` answer shows the game ended."""
+        """Log the final result when a ``play_action`` answer shows the game ended. Never raises
+        (the runner would abandon the match)."""
+        try:
+            self._on_action_result(result, context)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"[team] on_action_result failed ({type(exc).__name__}: {exc})")
+
+    def _on_action_result(self, result: dict, context: DecisionContext) -> None:
         super().on_action_result(result, context)
         if not isinstance(result, dict) or context.session_id in self._result_logged:
             return
@@ -223,7 +299,8 @@ class TeamAgent(LLMAgent):
             prompt_chars=sum(len(m["content"]) for m in messages), fallback=False,
         )
         meta.setdefault("attempts", [])  # a regenerated message keeps the first try's attempts
-        deadline = None if limits.budget is None else self._clock() + limits.budget
+        start = self._decision_started if self._decision_started is not None else self._clock()
+        deadline = None if limits.budget is None else start + limits.budget
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
             timeout = limits.call_timeout
@@ -263,6 +340,10 @@ class TeamAgent(LLMAgent):
             except ProviderError as exc:  # a provider other than ours
                 record.update(outcome="provider_error", latency_s=round(self._clock() - t0, 3))
                 self._log(f"[llm] {choice.kind}: attempt {attempt}/{MAX_ATTEMPTS} failed: {exc}")
+            except Exception as exc:  # noqa: BLE001 - anything unexpected: same as a failed attempt
+                record.update(outcome="unexpected_error", latency_s=round(self._clock() - t0, 3))
+                self._log(f"[llm] {choice.kind}: attempt {attempt}/{MAX_ATTEMPTS} raised "
+                          f"{type(exc).__name__}: {exc}")
 
         meta["fallback"] = True
         return None, None
