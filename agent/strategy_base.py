@@ -17,7 +17,8 @@ Order of calls for one move (``choose_action``)::
     on_decision(record)                      # the logged record (game, latency, tokens, ...)
 
 and for a Werewolf discussion message (``choose_message``) the same, with
-``override_message`` in place of ``override_action`` and ``review_message`` (may
+``override_message`` in place of ``override_action``, ``rewrite_message`` (may
+edit a chat) and ``review_message`` (may
 block a chat once; ``safe_message`` is the last resort) in place of
 ``review_action``. ``drain_events`` feeds vetoes / savers into the log.
 
@@ -65,6 +66,11 @@ class GameStrategy:
         ``select_lineup`` / ``doubles_turn`` (Pokémon templates) or ``message``.
         """
         return {}
+
+    def rewrite_message(self, message: Any, state: GameState, context: DecisionContext) -> Any | None:
+        """A model-written chat about to be sent. Return a replacement ``SendMessage`` (e.g. with
+        robotic wording cut), or None to keep it. Runs before ``review_message``."""
+        return None
 
     def review_message(self, message: Any, state: GameState, context: DecisionContext) -> str | None:
         """A model-written chat about to be sent (``SendMessage``). Return None to send it, or a

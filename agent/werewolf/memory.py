@@ -16,6 +16,7 @@ followed.
 
 from __future__ import annotations
 
+import random
 import re
 from dataclasses import dataclass, field
 
@@ -93,6 +94,18 @@ class WerewolfMemory:
     defenses: list[tuple[int, int, int]] = field(default_factory=list)
     eliminated_me: bool = False
     wolves_override: int | None = None  # set only when the state tells us the wolf count
+    seed: int = 0  # per-match random seed (set by the strategy from the session id)
+    _ties: dict[int, float] = field(default_factory=dict, repr=False)
+
+    def tie(self, seat: int) -> float:
+        """A per-match random tie-break key for ``seat`` (seeded, stable within the match).
+
+        Equal suspicion is ordered by this, never by seat number, so low seats
+        aren't always named first.
+        """
+        if seat not in self._ties:
+            self._ties[seat] = random.Random(f"{self.seed}:{seat}").random()
+        return self._ties[seat]
 
     # -- derived -------------------------------------------------------------------------------
 

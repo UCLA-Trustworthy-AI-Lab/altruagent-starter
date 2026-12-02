@@ -30,7 +30,9 @@ Discussion messages are capped at 40 words / 280 characters by the LLM agent
 from __future__ import annotations
 
 import math
+import random
 import re
+import zlib
 from typing import Any, Callable
 
 from agent.strategy_base import GameStrategy
@@ -47,7 +49,9 @@ from agent.werewolf.memory import (
 )
 from agent.werewolf.stats import (
     cleared_by_uncontested_seer,
+    is_flat,
     mistakes_left,
+    no_evidence_text,
     numbers_block,
     suspicion,
     wolves_left,
@@ -69,7 +73,33 @@ _WOLF_ALLY_HINT_RE = re.compile(
 )
 _SELF_WOLF_RE = re.compile(r"\b(?:i\s*am|i'm|im)\s+(?:a\s+|the\s+)?(?:were)?wolf\b|\bas\s+a\s+(?:were)?wolf\b")
 _SEER_TALK_RE = re.compile(r"\bseer\b|investigat|\bchecked\b|\bmy\s+(?:checks?|results?|visions?)\b|\binspected\b")
-_TONIGHT_RE = re.compile(r"\b(?:tonight|target|kill)\b[^0-9]{0,20}(?:player|p)\s*(\d{1,2})", re.I)
+_TONIGHT_RE = re.compile(r"\b(?:tonight|target|kill|agreed)\b[^0-9]{0,20}(?:player|p)\s*(\d{1,2})", re.I)
+
+
+# Robotic chat: talk about the strategy block instead of what players can see. Sentences with
+# these are cut by ``rewrite_message``; if nothing useful is left, a light question replaces it.
+_ROBOTIC_RE = re.compile(
+    r"\bsuspicion\s+(?:lists?|scores?|levels?|values?|ratings?)\b|\b(?:high|higher|highest|low|lowest|top)\s+suspicion\b"
+    r"|\btop\s+suspects?\b|\bsuspects?\s+lists?\b|\brank(?:s|ed|ing|ings)?\b|\d+(?:\.\d+)?\s*%|\bper\s?cent(?:age)?s?\b"
+    r"|\bstrateg(?:y|ies|ic)\b|\bnumbers?\b|\bflagged\b|\bbase\s+rate\b|\bprobabilit(?:y|ies)\b",
+    re.I,
+)
+_LIGHT_LINES = [
+    "P{x}, who are you leaning toward so far, and why?",
+    "Nothing solid from me yet. P{x}, what was your first read today?",
+    "P{x}, what would change your mind about today's vote?",
+    "Quiet start so far. P{x}, has anything stood out to you?",
+    "I want to hear more before I vote. P{x}, what's your take?",
+    "P{x}, if you had to vote right now, who and why?",
+]
+_DAY1_ANGLES = [
+    "Ask P{x} one specific question, e.g. who they would vote for right now and why.",
+    "Make one light observation about something visible so far (who spoke first, who hasn't spoken), then ask P{x} for their read.",
+    "React briefly, in your own words, to one thing someone has said so far.",
+    "Ask P{x} how they think the village should decide today's vote.",
+    "Say you have nothing solid yet and ask P{x} what they noticed.",
+    "Ask P{x} what kind of behaviour would make them suspicious today.",
+]
 
 
 def cap_words(text: str, words: int = MESSAGE_WORD_CAP, chars: int = MESSAGE_CHAR_CAP) -> str:
@@ -96,12 +126,19 @@ class WerewolfStrategy(GameStrategy):
         self._coordination_sent: set[tuple[int, int]] = set()  # (day, ally seat)
         self._log = log
         self.events: list[str] = []
+        self._seeded = False
+        self.rng = random.Random(0)
 
     # -- hooks -------------------------------------------------------------------------------
 
     def observe(self, state: GameState, context: DecisionContext) -> None:
         if self.mem.me is None and context.seat_position is not None:
             self.mem.me = context.seat_position
+        if not self._seeded:
+            # one seed per match (and seat, so our own seats at one table differ): random tie-breaks
+            self.mem.seed = zlib.crc32(f"{context.session_id}:{context.seat_position}".encode())
+            self.rng = random.Random(self.mem.seed)
+            self._seeded = True
         observation = state.observation if isinstance(state.observation, str) else str(state.observation or "")
         self.mem.observe(state.raw, observation)
 
@@ -124,7 +161,7 @@ class WerewolfStrategy(GameStrategy):
             today = sorted({(s, t) for d, s, t in mem.accusations if d == mem.day})
             if today:
                 out["accusations_today"] = [f"P{s}->P{t}" for s, t in today][:20]
-            directive = self.seer_directive() or self.wolf_counterclaim_directive()
+            directive = self.seer_directive() or self.wolf_counterclaim_directive() or self.day1_directive()
             if directive:
                 out["directive"] = directive
         elif mem.sub_phase == "night_seer":
@@ -155,13 +192,13 @@ class WerewolfStrategy(GameStrategy):
             earlier = {p: t for p, t in proposed.items() if p != mem.me and (mem.me is None or p < mem.me)}
             if earlier:
                 target = earlier[min(earlier)]
-                text = f"Agreed: Player{target} tonight."
+                text = f"Agreed: Player{target}."
             else:
                 ranking = self.wolf_kill_ranking()
                 if not ranking:
                     continue
-                target, why = ranking[0]
-                text = f"Tonight: Player{target}? ({why})"
+                target = ranking[0][0]
+                text = f"Tonight: Player{target}?"
             return SendMessage(cap_words(text), [ally])
         return None
 
@@ -183,7 +220,58 @@ class WerewolfStrategy(GameStrategy):
         recipients = getattr(message, "recipients", None) or []
         if self.mem.role == WOLF and recipients and set(recipients) <= self.mem.allies:
             return None  # a private word with an ally can mention the pack
-        return self.message_leak_reason(getattr(message, "content", "") or "")
+        content = getattr(message, "content", "") or ""
+        return self.message_leak_reason(content) or self.day1_crowd_reason(content)
+
+    def rewrite_message(self, message: Any, state: GameState, context: DecisionContext) -> Any | None:
+        """Cut robotic sentences (suspicion lists, rankings, percentages, "strategy", "numbers",
+        "flagged") from a public chat. Returns the rewritten ``SendMessage``, or None to keep it."""
+        recipients = list(getattr(message, "recipients", None) or [])
+        if recipients and self.mem.role == WOLF and set(recipients) <= self.mem.allies:
+            return None
+        content = getattr(message, "content", "") or ""
+        if not _ROBOTIC_RE.search(content):
+            return None
+        kept = [part for part in re.split(r"(?<=[.!?])\s+", content.strip()) if part and not _ROBOTIC_RE.search(part)]
+        text = " ".join(kept).strip()
+        if len(text.split()) < 4 or not re.search(r"[A-Za-z]", text):
+            text = self.light_line()
+        self.events.append("MESSAGE_REWRITTEN: robotic wording")
+        self._log(f"[werewolf] robotic chat rewritten: {content!r} -> {text!r}")
+        return SendMessage(cap_words(text), recipients) if recipients else SendMessage(cap_words(text))
+
+    def _someone(self) -> int | None:
+        """A random living player to address (not us, not an ally)."""
+        mem = self.mem
+        pool = sorted(mem.alive - {mem.me} - mem.allies) or sorted(mem.alive - {mem.me})
+        return self.rng.choice(pool) if pool else None
+
+    def light_line(self) -> str:
+        x = self._someone()
+        if x is None:
+            return SAFE_LINE
+        return self.rng.choice(_LIGHT_LINES).format(x=x)
+
+    def _day1_open(self) -> bool:
+        """Day 1 with no seer claim on the table and nothing for us to claim."""
+        mem = self.mem
+        return mem.day <= 1 and not mem.seer_claims and not mem.claimed_results \
+            and not self.seer_trigger() and not self.wolf_counterclaim_directive()
+
+    def day1_directive(self) -> str | None:
+        if not self._day1_open():
+            return None
+        x = self._someone()
+        angle = self.rng.choice(_DAY1_ANGLES).format(x=x if x is not None else "someone")
+        return (f"Day 1, no evidence yet. {angle} One short message; name at most one or two players; "
+                "vary your wording; no lists.")
+
+    def day1_crowd_reason(self, text: str) -> str | None:
+        if not self._day1_open():
+            return None
+        seats = {int(s) for s in _SEAT_RE.findall(text)}
+        if len(seats) >= 3:
+            return "it names three or more players at once on day 1; ask one player one question instead"
 
     def safe_message(self, state: GameState, context: DecisionContext) -> Any | None:
         mem = self.mem
@@ -261,14 +349,22 @@ class WerewolfStrategy(GameStrategy):
         return ", ".join(f"Night {mem.seer_result_night.get(s, '?')}: Player{s} is {r}" for s, r in items)
 
     def _investigate_rows(self):
+        """Unchecked players: suspicion (ignored when flat), then influence (messages + accusations
+        made), then a seeded random tie-break. Never defaults to the lowest seat."""
         mem = self.mem
         talk = {s: sum(1 for line in mem.transcript if line.sender == s) for s in mem.alive}
+        pushes = {s: sum(1 for _, speaker, _ in mem.accusations if speaker == s) for s in mem.alive}
         rows = [s for s in suspicion(mem) if s.seat not in mem.seer_results and s.seat != mem.me]
-        rows.sort(key=lambda s: (-s.p, -talk.get(s.seat, 0), s.seat))  # suspicion, then influential talkers
+        flat = is_flat(rows)
+        rows.sort(key=lambda s: (0.0 if flat else -round(s.p, 2),
+                                 -(talk.get(s.seat, 0) + pushes.get(s.seat, 0)), mem.tie(s.seat)))
         return rows, talk
 
     def _investigate_ranking(self) -> list[str]:
         rows, talk = self._investigate_rows()
+        if is_flat(rows):  # no evidence: order by influence (random among equals), no fake ranking by suspicion
+            return [no_evidence_text(rows) + "; these talk or push votes most"] + \
+                [f"P{s.seat}, {talk.get(s.seat, 0)} messages" for s in rows[:5]]
         return [f"P{s.seat} {s.p:.0%}, {talk.get(s.seat, 0)} messages" + (f" ({s.reasons[0]})" if s.reasons else "")
                 for s in rows[:5]]
 
@@ -291,10 +387,10 @@ class WerewolfStrategy(GameStrategy):
 
         def key(t: int):
             if t in mem.seer_claims:
-                return (0, 0, 0, t)
+                return (0, 0, 0, mem.tie(t))
             if accusing[t]:
-                return (1, -accusing[t], 0, t)
-            return (2, public.get(t, 0.5), -talk[t], t)
+                return (1, -accusing[t], 0, mem.tie(t))
+            return (2, round(public.get(t, 0.5), 6), -talk[t], mem.tie(t))
 
         ranked = sorted(targets, key=key)
         reasons = []
@@ -357,7 +453,7 @@ class WerewolfStrategy(GameStrategy):
         agree = {c: sum(1 for vd in mem.vote_days
                         if vd.votes.get(c) is not None and vd.votes.get(c) == vd.votes.get(claimant))
                  for c in candidates}
-        return sorted(candidates, key=lambda c: (-agree[c], c))[0]
+        return sorted(candidates, key=lambda c: (-agree[c], mem.tie(c)))[0]
 
     def bus_ok(self, ally: int) -> bool:
         """An ally certain to be voted out anyway: at least half the living players named them."""
@@ -374,6 +470,10 @@ class WerewolfStrategy(GameStrategy):
             rows = [s for s in suspicion(mem, public=True) if s.seat not in self._wolves()]
         else:
             rows = [s for s in suspicion(mem) if s.p > 0]
+        if is_flat(rows):
+            known = [f"P{s.seat} (your own seer check: wolf)" for s in rows if s.known and s.p >= 1.0]
+            return known + [no_evidence_text(rows) + ". Vote for whoever today's discussion gave a concrete "
+                            "reason against (a claim, a vote, something said), not by seat."]
         return [f"P{s.seat} {s.p:.0%}" + (f" ({s.reasons[0]})" if s.reasons else "") for s in rows[:5]]
 
     def _vote_order(self) -> list[int]:

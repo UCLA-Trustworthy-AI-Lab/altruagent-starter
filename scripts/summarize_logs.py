@@ -67,6 +67,7 @@ def summarize(records: list[dict]) -> dict:
         "draft_saver": sum(1 for e in events if e.startswith("DRAFT_SAVER")),
         "blocked_chats": sum(1 for e in events if e.startswith("MESSAGE_BLOCKED")),
         "scrubs": sum(1 for e in events if e.startswith("SCRUB")),
+        "rewritten_chats": sum(1 for e in events if e.startswith("MESSAGE_REWRITTEN")),
         "timeouts": sum(1 for a in attempts if a.get("outcome") == "timeout"),
         "out_of_time": sum(1 for r in decisions if r.get("out_of_time")),
         "quota_errors": sum(1 for a in attempts if a.get("outcome") == "insufficient_quota"),
@@ -95,6 +96,7 @@ def render(name: str, s: dict) -> str:
         f"   decisions {s['decisions']} ({kinds or 'none'})",
         f"   retries {s['retries']} | fallbacks {s['fallbacks']} | vetoes {s['vetoes']} | "
         f"BANK_SAVER {s['bank_saver']} | DRAFT_SAVER {s['draft_saver']} | blocked chats {s['blocked_chats']} | "
+        f"rewritten chats {s['rewritten_chats']} | "
         f"scrubs {s['scrubs']}",
         f"   timeouts {s['timeouts']} | out of time {s['out_of_time']} | quota errors {s['quota_errors']} | "
         f"latency p50 {_seconds(s['p50'])} p95 {_seconds(s['p95'])}",

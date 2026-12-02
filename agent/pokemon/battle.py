@@ -59,6 +59,43 @@ class Board:
     trick_room: bool
     weather: str
     turn: int
+    our_side: str = ""  # our side conditions, as one to_id'd string (reflect, lightscreen, ...)
+    field_ids: str = ""  # field effects (trickroom, terrains, gravity, ...), to_id'd
+
+
+def _ids(container: object) -> str:
+    """Every key / entry of a side-condition or field container, to_id'd and joined."""
+    if isinstance(container, dict):
+        return "|".join(to_id(k) for k in container)
+    if isinstance(container, (list, tuple, set)):
+        return "|".join(to_id(x) for x in container)
+    return to_id(container) if container else ""
+
+
+# A move that sets something already up wastes the turn (Trick Room cancels itself).
+_WEATHER_IDS = {"raindance": ("rain",), "sunnyday": ("sun",), "sandstorm": ("sand",),
+                "snowscape": ("snow", "hail"), "hail": ("snow", "hail")}
+_SIDE_IDS = {"reflect": "reflect", "lightscreen": "lightscreen", "auroraveil": "auroraveil",
+             "safeguard": "safeguard", "mist": "mist", "luckychant": "luckychant"}
+_FIELD_IDS = {"electricterrain": "electricterrain", "grassyterrain": "grassyterrain",
+              "psychicterrain": "psychicterrain", "mistyterrain": "mistyterrain",
+              "gravity": "gravity", "magicroom": "magicroom", "wonderroom": "wonderroom"}
+
+
+def already_active(board: "Board", move_id: str) -> str | None:
+    """What a field / side / weather move would duplicate (or cancel), or None."""
+    mid = to_id(move_id)
+    if mid == "tailwind" and board.tailwind_ours:
+        return "our Tailwind is already up"
+    if mid == "trickroom" and board.trick_room:
+        return "Trick Room is already up and would be cancelled"
+    if mid in _SIDE_IDS and _SIDE_IDS[mid] in board.our_side:
+        return f"{mid} is already up on our side"
+    if mid in _FIELD_IDS and _FIELD_IDS[mid] in board.field_ids:
+        return f"{mid} is already up"
+    if mid in _WEATHER_IDS and any(w in to_id(board.weather) for w in _WEATHER_IDS[mid]):
+        return f"the weather from {mid} is already up"
+    return None
 
 
 def _has(container: object, word: str) -> bool:
@@ -102,6 +139,8 @@ def make_board(template: dict, obs: dict, cards: dict[str, dict]) -> Board:
         trick_room=_has(obs.get("fields"), "trickroom") or _has(obs.get("field"), "trickroom"),
         weather=str(obs.get("weather") or ""),
         turn=int(obs.get("turn") or 0),
+        our_side=_ids(obs.get("side_conditions")),
+        field_ids=_ids(obs.get("fields")) + "|" + _ids(obs.get("field")),
     )
 
 

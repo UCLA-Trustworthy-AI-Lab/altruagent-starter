@@ -155,6 +155,7 @@ class TeamAgent(LLMAgent):
         """
         if not isinstance(value, SendMessage):
             return value
+        value = self._rewrite(value, state, context)
         problem = self._hook("review_message", value, state, context)
         if not problem:
             return value
@@ -171,6 +172,7 @@ class TeamAgent(LLMAgent):
             self._round_ended = True
             return retry
         if isinstance(retry, SendMessage):
+            retry = self._rewrite(retry, state, context)
             second = self._hook("review_message", retry, state, context)
             if not second:
                 return retry
@@ -184,6 +186,12 @@ class TeamAgent(LLMAgent):
         if safe is TERMINATE_MESSAGING:
             self._round_ended = True
         return safe
+
+    def _rewrite(self, value: SendMessage, state: GameState, context: DecisionContext) -> SendMessage:
+        """The strategy's ``rewrite_message`` (e.g. cutting robotic wording); keeps the original if it
+        returns anything but a ``SendMessage``."""
+        rewritten = self._hook("rewrite_message", value, state, context)
+        return rewritten if isinstance(rewritten, SendMessage) else value
 
     def on_action_result(self, result: dict, context: DecisionContext) -> None:
         """Log the final result when a ``play_action`` answer shows the game ended."""

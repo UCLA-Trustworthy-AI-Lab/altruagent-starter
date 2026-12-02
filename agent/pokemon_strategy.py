@@ -321,11 +321,15 @@ class PokemonStrategy(GameStrategy):
         quote = SUN_TZU[pick_number % len(SUN_TZU)]
         summary = summary.strip()
         room = SUMMARY_LIMIT - len(quote) - 1
-        if room >= 20:
-            if len(summary) > room:
-                summary = summary[: room - 1].rstrip() + "…"
-            return f"{summary} {quote}"
-        return summary[:SUMMARY_LIMIT]
+        if room < 1:
+            return quote[:SUMMARY_LIMIT]
+        if len(summary) > room:
+            # trim the reason at a word boundary; the quote always stays whole
+            cut = summary[: room - 1]
+            if " " in cut and not summary[room - 1].isspace():
+                cut = cut.rsplit(" ", 1)[0]
+            summary = cut.rstrip(" ,;:-") + "…"
+        return f"{summary} {quote}" if summary.strip("…") else quote
 
     def _best_lineup(self, state: GameState) -> dict | None:
         tmpl = _template(state, "select_lineup")
@@ -351,6 +355,10 @@ class PokemonStrategy(GameStrategy):
             return f"slot {slot}: {sid} used Protect last turn"
         if row.kind == "move" and row.move_id == "fakeout" and self.active_since.get(sid, self.turn) < self.turn:
             return f"slot {slot}: Fake Out only works on the first turn out"
+        if row.kind == "move":
+            up = battle.already_active(board, row.move_id)
+            if up:
+                return f"slot {slot}: {row.move_id} wasted ({up})"
         return None
 
     def _review_doubles(self, action: dict, reason: str | None, fallback: bool, state: GameState) -> Any:
