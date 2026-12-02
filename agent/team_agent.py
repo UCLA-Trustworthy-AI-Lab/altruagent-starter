@@ -45,7 +45,7 @@ from agent.openai_client import LLMError, LLMQuotaExceeded, LLMRateLimited, LLMR
 from agent.pokemon_strategy import PokemonStrategy
 from agent.strategy_base import GameStrategy
 from agent.werewolf_strategy import WerewolfStrategy
-from altruagent import DecisionContext, GameState
+from altruagent import TERMINATE_MESSAGING, DecisionContext, GameState, SendMessage
 from examples.llm.base import Choice, InvalidChoice
 from examples.llm.providers import DEFAULT_OPENAI_BASE_URL, ProviderError
 from examples.llm_agent import (
@@ -57,6 +57,7 @@ from examples.llm_agent import (
     LLMAgent,
     _accepts_timeout,
     _is_realtime,
+    _message_choice,
     _state_json,
 )
 
@@ -89,6 +90,8 @@ class TeamAgent(LLMAgent):
         self._strategy_obj: GameStrategy | None = None
         self._sleep = sleep
         self._meta: dict = {}
+        self._retry_note: str | None = None  # extra instruction for a regenerated message
+        self._result_logged: set[str] = set()
 
     # -- strategy hooks -----------------------------------------------------------------------
 
@@ -135,9 +138,68 @@ class TeamAgent(LLMAgent):
         if override is not None:
             self._record(state, context, override, started, source="strategy")
             return override
+        already_ended = self._round_ended and state.state_version == self._round
         value = super().choose_message(state, context)
+        value = self._guard_message(value, state, context)
+        if already_ended and value is TERMINATE_MESSAGING:
+            return value  # the runner re-asks until the window closes: don't log every repeat
         self._record(state, context, value, started)
         return value
+
+    def _guard_message(self, value: Any, state: GameState, context: DecisionContext) -> Any:
+        """Check a model-written chat with the strategy's ``review_message`` before it is sent.
+
+        A blocked message is regenerated once with the reason; if that one is
+        blocked too, the strategy's ``safe_message`` (default: end the round) is
+        sent instead. Messages from ``override_message`` never come through here.
+        """
+        if not isinstance(value, SendMessage):
+            return value
+        problem = self._hook("review_message", value, state, context)
+        if not problem:
+            return value
+        events = self._meta.setdefault("events", [])
+        events.append(f"MESSAGE_BLOCKED: {problem}")
+        self._log(f"[team] message blocked before sending ({problem}); asking the model once more")
+        self._retry_note = (f"Your previous message was NOT sent because {problem}. Write a different message "
+                            "that avoids this, or end your part of the discussion.")
+        try:
+            retry, _ = self._ask(_message_choice(state, requests_left=0), state, context, counter="message_calls")
+        finally:
+            self._retry_note = None
+        if retry is TERMINATE_MESSAGING:
+            self._round_ended = True
+            return retry
+        if isinstance(retry, SendMessage):
+            second = self._hook("review_message", retry, state, context)
+            if not second:
+                return retry
+            events.append(f"MESSAGE_BLOCKED: {second}")
+        safe = self._hook("safe_message", state, context, default=TERMINATE_MESSAGING)
+        if not isinstance(safe, SendMessage) or self._hook("review_message", safe, state, context):
+            safe = TERMINATE_MESSAGING
+        self._log("[team] regenerated message still blocked; sending a safe line instead"
+                  if isinstance(safe, SendMessage) else "[team] regenerated message still blocked; ending the round")
+        events.append("MESSAGE_SAFE_LINE" if isinstance(safe, SendMessage) else "MESSAGE_TERMINATED")
+        if safe is TERMINATE_MESSAGING:
+            self._round_ended = True
+        return safe
+
+    def on_action_result(self, result: dict, context: DecisionContext) -> None:
+        """Log the final result when a ``play_action`` answer shows the game ended."""
+        super().on_action_result(result, context)
+        if not isinstance(result, dict) or context.session_id in self._result_logged:
+            return
+        state = result.get("state") if isinstance(result.get("state"), dict) else result
+        if not (state.get("is_terminal") or state.get("status") == "completed"):
+            return
+        self._result_logged.add(context.session_id)
+        outcome = state.get("final_result") if isinstance(state.get("final_result"), dict) else state
+        self.decision_log.write(context.session_id, {
+            "kind": "result", "session_id": context.session_id, "game_type": context.game_type,
+            "seat": context.seat_position, "your_return": outcome.get("your_return"),
+            "winner_agent_id": outcome.get("winner_agent_id"), "termination_reason": outcome.get("termination_reason"),
+        })
 
     # -- the model-call loop (replaces LLMAgent._ask) -------------------------------------------
 
@@ -150,8 +212,9 @@ class TeamAgent(LLMAgent):
         meta = self._meta
         meta.update(
             kind=choice.kind, model=limits.model, budget_s=limits.budget, call_timeout_s=limits.call_timeout,
-            prompt_chars=sum(len(m["content"]) for m in messages), attempts=[], fallback=False,
+            prompt_chars=sum(len(m["content"]) for m in messages), fallback=False,
         )
+        meta.setdefault("attempts", [])  # a regenerated message keeps the first try's attempts
         deadline = None if limits.budget is None else self._clock() + limits.budget
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -213,10 +276,13 @@ class TeamAgent(LLMAgent):
             payload["strategy"] = extra
         payload["recent_messages"] = self._transcript[-TRANSCRIPT_LIMIT:]
         payload["state"] = _state_json(state)
-        return [
+        messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)},
         ]
+        if self._retry_note:
+            messages.append({"role": "user", "content": self._retry_note})
+        return messages
 
     def _call(self, messages: list[dict], choice: Choice, limits: CallLimits, timeout: float) -> LLMResult:
         provider = self._provider
@@ -272,6 +338,7 @@ class TeamAgent(LLMAgent):
             "budget_s": meta.get("budget_s"),
             "call_timeout_s": meta.get("call_timeout_s"),
             "action": describe_action(value),
+            "events": list(meta.get("events", [])) + list(self._hook("drain_events", default=[]) or []),
         }
         self.decision_log.write(context.session_id, record)
         self._hook("on_decision", record)

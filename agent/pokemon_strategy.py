@@ -117,6 +117,11 @@ class PokemonStrategy(GameStrategy):
         self.last_protect: dict[str, int] = {}  # species -> turn it last used Protect
         self.vetoes: list[str] = []
         self.savers: list[str] = []
+        self.events: list[str] = []
+
+    def drain_events(self) -> list[str]:
+        events, self.events = self.events, []
+        return events
 
     # -- memory ---------------------------------------------------------------------------------
 
@@ -222,6 +227,7 @@ class PokemonStrategy(GameStrategy):
                 if ranking:
                     score, action = ranking[0]
                     self.savers.append("DRAFT_SAVER")
+                    self.events.append(f"DRAFT_SAVER: {left:.1f}s left")
                     self._log(f"[pokemon] DRAFT_SAVER: {left:.1f}s left, taking top-scored {score.card_id}")
                     return WithReasoning(action, f"Quick pick: {score.species}, the top-ranked card.")
         if state.phase == "moving":
@@ -232,6 +238,7 @@ class PokemonStrategy(GameStrategy):
                     payload = battle.best_payload(built[1])
                     self._remember(payload, built[0])
                     self.savers.append("BANK_SAVER")
+                    self.events.append(f"BANK_SAVER: {bank:.0f}s of bank left")
                     self._log(f"[pokemon] BANK_SAVER: {bank:.0f}s of bank left, playing the top-ranked option per slot")
                     return WithReasoning(payload, "Quick move to save the clock.")
         return None
@@ -305,6 +312,7 @@ class PokemonStrategy(GameStrategy):
         if ranking and (not isinstance(action, LegalAction) or action.action_id not in legal_ids or fallback):
             score, best = ranking[0]
             self.vetoes.append("draft: illegal or fallback pick")
+            self.events.append("VETO: draft: illegal or fallback pick")
             self._log(f"[pokemon] VETO draft pick -> top-scored {score.card_id}")
             action, reason = best, f"Drafting {score.species}: {score.reason}."
         return WithReasoning(action, self._sun_tzu(reason or "Strong pick for our team.", len(self.our_cards())))
@@ -368,6 +376,7 @@ class PokemonStrategy(GameStrategy):
             payload = battle.best_payload(tables, exclude=self._bad_keys(tables, board), keep=keep)
             for problem in bad_slots.values():
                 self.vetoes.append(problem)
+                self.events.append(f"VETO: {problem}")
                 self._log(f"[pokemon] VETO {problem}")
             reason = "Adjusted to avoid a self-harmful move."
         self._remember(payload, board)

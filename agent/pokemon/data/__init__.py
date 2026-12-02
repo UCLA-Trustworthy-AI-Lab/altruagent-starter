@@ -1,15 +1,20 @@
-"""Static Pokémon data: type chart, natures, common VGC species and moves.
+"""Static Pokémon data: type chart, natures, species and moves.
 
-Species and move entries are compact strings parsed at import. They cover the
-Pokémon and moves most likely to appear in a Regulation G/I VGC draft pool;
-anything missing falls back to the server's data (battle, Team Preview) or to
-neutral defaults (draft). Values are Gen 9 base stats / move data, typed in
-from reference knowledge, so treat them as estimates.
+Species and moves come from Pokémon Showdown's own data
+(play.pokemonshowdown.com/data/pokedex.json and moves.json, vendored as compact
+JSON next to this file: ``species.json``, ``moves.json``; regenerate with
+scripts/vendor_showdown.py). They are loaded once at import.
+
+The small hand-written tables below are only a fallback for a name Showdown's
+data doesn't have; a name found in neither is reported once on stdout. The
+server's own data (battle, Team Preview) still wins over both.
 """
 
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 TYPES = ["normal", "fire", "water", "electric", "grass", "ice", "fighting", "poison", "ground",
          "flying", "psychic", "bug", "rock", "ghost", "dragon", "dark", "steel", "fairy"]
@@ -279,7 +284,7 @@ selfdestruct|normal|p|200|0|a
 lavaplume|fire|s|80|0|a
 sludgewave|poison|s|95|0|a
 bulldoze|ground|p|60|0|a
-parabolicharge|electric|s|65|0|a
+paraboliccharge|electric|s|65|0|a
 petalblizzard|grass|p|90|0|a
 astralbarrage|ghost|s|120|0|f
 glaciallance|ice|p|120|0|f
@@ -412,45 +417,109 @@ shedtail|normal|x|0|0|s
 
 
 class Species:
-    __slots__ = ("id", "types", "base")
+    __slots__ = ("id", "types", "base", "abilities")
 
-    def __init__(self, sid: str, types: list[str], base: dict[str, int]) -> None:
-        self.id, self.types, self.base = sid, types, base
+    def __init__(self, sid: str, types: list[str], base: dict[str, int], abilities: list[str] | None = None) -> None:
+        self.id, self.types, self.base, self.abilities = sid, types, base, abilities or []
 
 
 class Move:
-    __slots__ = ("id", "type", "category", "power", "priority", "target")
+    __slots__ = ("id", "type", "category", "power", "priority", "target", "flags", "hits")
 
-    def __init__(self, mid: str, mtype: str, category: str, power: int, priority: int, target: str) -> None:
+    def __init__(self, mid: str, mtype: str, category: str, power: int, priority: int, target: str,
+                 flags: tuple[str, ...] = (), hits: int = 1) -> None:
         self.id, self.type, self.category, self.power = mid, mtype, category, power
-        self.priority, self.target = priority, target
+        self.priority, self.target, self.flags, self.hits = priority, target, flags, hits
 
     @property
     def damaging(self) -> bool:
         return self.category in ("physical", "special") and self.power > 0
 
 
-SPECIES: dict[str, Species] = {}
+_CATEGORIES = {"p": "physical", "s": "special", "x": "status"}
+
+# -- hand-written fallback tables ----------------------------------------------------------------
+HAND_SPECIES: dict[str, Species] = {}
 for _line in _SPECIES_TEXT.strip().splitlines():
     _sid, _types, _stats = _line.split("|")
-    SPECIES[_sid] = Species(_sid, _types.split("/"), dict(zip(STATS, map(int, _stats.split()))))
+    HAND_SPECIES[_sid] = Species(_sid, _types.split("/"), dict(zip(STATS, map(int, _stats.split()))))
 
-_CATEGORIES = {"p": "physical", "s": "special", "x": "status"}
-MOVES: dict[str, Move] = {}
+HAND_MOVES: dict[str, Move] = {}
 for _line in _MOVES_TEXT.strip().splitlines():
     _mid, _type, _cat, _pow, _pri, _tgt = _line.split("|")
-    MOVES[_mid] = Move(_mid, _type, _CATEGORIES[_cat], int(_pow), int(_pri), _tgt)
+    HAND_MOVES[_mid] = Move(_mid, _type, _CATEGORIES[_cat], int(_pow), int(_pri), _tgt)
+
+# -- Showdown data ---------------------------------------------------------------------------------
+_DIR = Path(__file__).resolve().parent
+# Multi-hit moves: expected hits ([2, 5] -> 3; Population Bomb's 10 rolls -> ~7). Triple Axel /
+# Triple Kick escalate (20/40/60 -> 120 total), handled through the hand table's 120 power.
+_ESCALATING = {"tripleaxel", "triplekick"}
+
+
+def _expected_hits(hits: object) -> float:
+    if isinstance(hits, list) and len(hits) == 2:
+        return 3.0 if hits == [2, 5] else (hits[0] + hits[1]) / 2
+    if isinstance(hits, int):
+        return 7.0 if hits == 10 else float(hits)
+    return 1.0
+
+
+def _load(name: str) -> dict:
+    try:
+        data = json.loads((_DIR / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"[pokemon] could not load {name}; using the hand-written table only")
+        return {}
+    data.pop("_meta", None)
+    return data
+
+
+SHOWDOWN_SPECIES: dict[str, Species] = {
+    sid: Species(sid, d["t"], dict(zip(STATS, d["b"])), d.get("a")) for sid, d in _load("species.json").items()
+}
+SHOWDOWN_MOVES: dict[str, Move] = {}
+for _mid, _d in _load("moves.json").items():
+    _power = _d["p"]
+    if _mid in _ESCALATING and _mid in HAND_MOVES:
+        _power = HAND_MOVES[_mid].power
+    elif _d.get("h"):
+        _power = round(_power * _expected_hits(_d["h"]))
+    elif _power == 0 and _d["c"] != "x" and _mid in HAND_MOVES:  # variable power (Low Kick, Heavy Slam...)
+        _power = HAND_MOVES[_mid].power
+    elif _power == 0 and _d["c"] != "x":
+        _power = 60
+    _flags = tuple(_d.get("f") or ())
+    SHOWDOWN_MOVES[_mid] = Move(_mid, _d["t"], _CATEGORIES[_d["c"]], _power, _d["r"], _d["g"], _flags,
+                                int(_expected_hits(_d.get("h"))))
+
+SPECIES: dict[str, Species] = {**HAND_SPECIES, **SHOWDOWN_SPECIES}
+MOVES: dict[str, Move] = {**HAND_MOVES, **SHOWDOWN_MOVES}
+
+_reported: set[str] = set()
+
+
+def _report_unknown(kind: str, name: str) -> None:
+    if name and name not in _reported:
+        _reported.add(name)
+        print(f"[pokemon] unknown {kind} {name!r}: not in Showdown data or the fallback table")
 
 
 def species(name: object) -> Species | None:
     sid = to_id(name)
+    if not sid:
+        return None
     if sid in SPECIES:
         return SPECIES[sid]
-    for suffix in ("therian", "incarnate", "f", "m"):  # loose forme matching
+    for suffix in ("incarnate", "f", "m"):  # loose forme matching
         if sid.endswith(suffix) and sid[: -len(suffix)] in SPECIES:
             return SPECIES[sid[: -len(suffix)]]
+    _report_unknown("species", sid)
     return None
 
 
 def move(name: object) -> Move | None:
-    return MOVES.get(to_id(name))
+    mid = to_id(name)
+    found = MOVES.get(mid)
+    if found is None and mid:
+        _report_unknown("move", mid)
+    return found

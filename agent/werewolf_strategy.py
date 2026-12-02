@@ -12,14 +12,19 @@ options and vetoes clearly self-harmful votes.
 - ``override_message``: wolves send ONE templated private message per living
   ally per discussion proposing tonight's target ("Tonight: Player5?"). The
   model still chooses the actual kill at night.
+- ``review_message``: blocks a model-written chat that would leak (a wolf
+  hinting at allies, vouching for an ally, or revealing its role; the seer
+  mentioning seer information before the reveal rule says to claim). The
+  team agent then regenerates it once; ``safe_message`` is the last resort.
+  Code-written private wolf coordination is exempt.
 - ``review_action``: vetoes (a villager/seer abstaining; the seer not voting a
   known living wolf; a wolf voting an ally outside the bus condition; a vote
   for a player cleared by an uncontested seer claim), a better choice when the
   model gave no answer (FALLBACK), and a scrub of ``reasoning_summary`` so it
   never leaks our role, allies or unclaimed seer results.
 
-Discussion messages themselves are capped at 40 words / 280 characters by the
-LLM agent (examples/llm_agent.py), and at most two model messages per window.
+Discussion messages are capped at 40 words / 280 characters by the LLM agent
+(examples/llm_agent.py), and at most two model messages per window.
 """
 
 from __future__ import annotations
@@ -30,7 +35,16 @@ from typing import Any, Callable
 
 from agent.strategy_base import GameStrategy
 from agent.werewolf import prompts
-from agent.werewolf.memory import SEER, VILLAGER, WOLF, WerewolfMemory
+from agent.werewolf.memory import (
+    _ACCUSE_WORDS,
+    _DEFEND_WORDS,
+    _NEGATION_RE,
+    _SEAT_RE,
+    SEER,
+    VILLAGER,
+    WOLF,
+    WerewolfMemory,
+)
 from agent.werewolf.stats import (
     cleared_by_uncontested_seer,
     mistakes_left,
@@ -47,6 +61,14 @@ NEUTRAL_REASON = {
     "night_wolf": "Night action.",
     "night_seer": "Night action.",
 }
+SAFE_LINE = "Still weighing today's votes. I'll go with the strongest evidence."
+_WOLF_ALLY_HINT_RE = re.compile(
+    r"\bpartners?\b|\bfellow\s+(?:were)?wol(?:f|ves)\b|\bwe\s+(?:were)?wolves\b|\bus\s+(?:were)?wolves\b"
+    r"|\bmy\s+(?:were)?wol(?:f|ves)\b|\bour\s+(?:pack|kill|night|target)\b|\bmy\s+pack\b"
+    r"|\btonight\s+we\b|\bwe\s+(?:should\s+|will\s+)?kill\b|\bmy\s+ally\b|\bour\s+allies\b"
+)
+_SELF_WOLF_RE = re.compile(r"\b(?:i\s*am|i'm|im)\s+(?:a\s+|the\s+)?(?:were)?wolf\b|\bas\s+a\s+(?:were)?wolf\b")
+_SEER_TALK_RE = re.compile(r"\bseer\b|investigat|\bchecked\b|\bmy\s+(?:checks?|results?|visions?)\b|\binspected\b")
 _TONIGHT_RE = re.compile(r"\b(?:tonight|target|kill)\b[^0-9]{0,20}(?:player|p)\s*(\d{1,2})", re.I)
 
 
@@ -73,6 +95,7 @@ class WerewolfStrategy(GameStrategy):
         self.vetoes: list[str] = []
         self._coordination_sent: set[tuple[int, int]] = set()  # (day, ally seat)
         self._log = log
+        self.events: list[str] = []
 
     # -- hooks -------------------------------------------------------------------------------
 
@@ -151,9 +174,50 @@ class WerewolfStrategy(GameStrategy):
         replacement, why = self._veto(action, state.legal_actions, is_fallback)
         if replacement is not None and replacement is not action:
             self.vetoes.append(why)
+            self.events.append(f"VETO: {why}")
             self._log(f"[werewolf] VETO: {why} -> {replacement.label}")
             action, reason = replacement, NEUTRAL_REASON.get(self.mem.sub_phase or "", "Playing on.")
         return WithReasoning(action, self.scrub_reasoning(reason))
+
+    def review_message(self, message: Any, state: GameState, context: DecisionContext) -> str | None:
+        recipients = getattr(message, "recipients", None) or []
+        if self.mem.role == WOLF and recipients and set(recipients) <= self.mem.allies:
+            return None  # a private word with an ally can mention the pack
+        return self.message_leak_reason(getattr(message, "content", "") or "")
+
+    def safe_message(self, state: GameState, context: DecisionContext) -> Any | None:
+        mem = self.mem
+        spoke = any(line.sender == mem.me and line.day == mem.day and not line.recipients for line in mem.transcript)
+        return None if spoke else SendMessage(SAFE_LINE)
+
+    def drain_events(self) -> list[str]:
+        events, self.events = self.events, []
+        return events
+
+    def message_leak_reason(self, text: str) -> str | None:
+        """Why a chat must not be sent, or None. Same spirit as the reasoning_summary scrub."""
+        mem = self.mem
+        low = text.lower()
+        if mem.role == WOLF:
+            if _WOLF_ALLY_HINT_RE.search(low):
+                return "it hints that you have wolf allies"
+            if _SELF_WOLF_RE.search(low):
+                return "it reveals that you are a wolf"
+            for sentence in re.split(r"[.!?;\n]+", low):
+                seats = {int(s) for s in _SEAT_RE.findall(sentence)} & mem.allies
+                if not seats:
+                    continue
+                negated = bool(_NEGATION_RE.search(sentence))
+                accuses = bool(_ACCUSE_WORDS.search(sentence)) and not negated
+                if negated or (_DEFEND_WORDS.search(sentence) and not accuses) or "vouch" in sentence:
+                    return f"it vouches for Player{min(seats)}, your ally, which can expose you both"
+        if mem.role == SEER and not mem.my_claimed and self.seer_trigger() is None:
+            if _SEER_TALK_RE.search(low):
+                return "it mentions seer information, and the reveal rule does not say to claim yet"
+            for seat in mem.seer_results:
+                if re.search(rf"\b(?:player|p)\s*{seat}\b[^.]{{0,20}}\b(?:is|was)\b[^.]{{0,8}}\b(?:wolf|villager|innocent)", low):
+                    return "it gives away a private seer result before you claim"
+        return None
 
     # -- seer -------------------------------------------------------------------------------
 
@@ -381,6 +445,7 @@ class WerewolfStrategy(GameStrategy):
 
     def scrub_reasoning(self, text: str | None) -> str | None:
         if self.leaks(text):
+            self.events.append("SCRUB: reasoning_summary")
             self._log("[werewolf] reasoning_summary scrubbed (it leaked private info)")
             return NEUTRAL_REASON.get(self.mem.sub_phase or "", "Playing on.")
         return text

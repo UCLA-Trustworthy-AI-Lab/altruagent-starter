@@ -17,7 +17,9 @@ Order of calls for one move (``choose_action``)::
     on_decision(record)                      # the logged record (game, latency, tokens, ...)
 
 and for a Werewolf discussion message (``choose_message``) the same, with
-``override_message`` in place of ``override_action``.
+``override_message`` in place of ``override_action`` and ``review_message`` (may
+block a chat once; ``safe_message`` is the last resort) in place of
+``review_action``. ``drain_events`` feeds vetoes / savers into the log.
 
 Rules for hooks:
 
@@ -63,6 +65,22 @@ class GameStrategy:
         ``select_lineup`` / ``doubles_turn`` (Pokémon templates) or ``message``.
         """
         return {}
+
+    def review_message(self, message: Any, state: GameState, context: DecisionContext) -> str | None:
+        """A model-written chat about to be sent (``SendMessage``). Return None to send it, or a
+        short reason it must not be sent (the model then gets one retry with that reason).
+        Messages from ``override_message`` are not reviewed."""
+        return None
+
+    def safe_message(self, state: GameState, context: DecisionContext) -> Any | None:
+        """What to send when a regenerated chat is blocked again: a harmless ``SendMessage``,
+        or None to end the round (``TERMINATE_MESSAGING``)."""
+        return None
+
+    def drain_events(self) -> list[str]:
+        """Events since the last call (vetoes, savers, scrubs), written into the decision's log
+        record. Return them and forget them."""
+        return []
 
     def review_action(self, value: Any, state: GameState, context: DecisionContext) -> Any:
         """The move about to be sent (often ``WithReasoning``). Return it, or a legal replacement."""

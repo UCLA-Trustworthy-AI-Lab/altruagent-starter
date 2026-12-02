@@ -21,7 +21,7 @@ from agent.pokemon.data import CHART, IMMUNITY_ABILITIES, NATURES, STATS, Move, 
 LEVEL = 50
 
 HITS_ALLY = {"earthquake", "surf", "discharge", "bulldoze", "explosion", "selfdestruct", "lavaplume",
-             "sludgewave", "boomburst", "parabolicharge", "petalblizzard"}
+             "sludgewave", "boomburst", "paraboliccharge", "petalblizzard"}
 PROTECT = {"protect", "detect", "spikyshield", "kingsshield", "banefulbunker", "silktrap", "burningbulwark"}
 SPEED_CONTROL = {"tailwind", "trickroom", "icywind", "electroweb", "thunderwave"}
 REDIRECTION = {"followme", "ragepowder"}
@@ -88,10 +88,19 @@ def make_mon(summary: dict | None = None, card: dict | None = None) -> Mon:
     return Mon(
         species=to_id(name), types=types, base=base,
         evs=_norm_stats(card.get("evs")), nature=to_id(card.get("nature")) or None,
-        item=to_id(summary.get("item") or card.get("item")), ability=to_id(summary.get("ability") or card.get("ability")),
+        item=to_id(summary.get("item") or card.get("item")), ability=_ability(summary, card, data),
         moves=moves, hp_fraction=float(hp_fraction), boosts=_norm_stats(summary.get("boosts")),
         status=to_id(summary.get("status")), known=known,
     )
+
+
+def _ability(summary: dict, card: dict, data) -> str:
+    """The revealed / drafted ability, else the species' only possible one (Showdown data)."""
+    known = to_id(summary.get("ability") or card.get("ability"))
+    if known:
+        return known
+    options = getattr(data, "abilities", None) or []
+    return options[0] if len(options) == 1 else ""
 
 
 def stat(mon: Mon, key: str) -> int:
