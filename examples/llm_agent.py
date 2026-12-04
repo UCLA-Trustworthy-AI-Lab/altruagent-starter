@@ -97,7 +97,8 @@ REALTIME_PLAYERS: dict[str, Callable[..., Any]] = {
 TEAM_GAMES = frozenset({hok.GAME_TYPE})
 
 MAX_ATTEMPTS = 2  # the first answer plus one retry with the validation error
-MESSAGE_REQUESTS_PER_ROUND = 2  # model calls per discussion round before auto-ending it
+MESSAGE_REQUESTS_PER_ROUND = 2  # messaging decisions per round before auto-ending it
+WEREWOLF_MESSAGES_PER_ROUND = 5
 STATE_CHAR_LIMIT = 16_000
 REASONING_CHAR_LIMIT = 280
 MESSAGE_WORD_LIMIT = 40
@@ -216,15 +217,16 @@ class LLMAgent:
 
     def choose_message(self, state: GameState, context: DecisionContext):
         self._remember(state)
+        limit = WEREWOLF_MESSAGES_PER_ROUND if context.game_type == "werewolf" else MESSAGE_REQUESTS_PER_ROUND
         # state_version only advances on moves, so it identifies one discussion round.
         if state.state_version != self._round:
             self._round, self._round_requests, self._round_ended = state.state_version, 0, False
-        if self._round_ended or self._round_requests >= MESSAGE_REQUESTS_PER_ROUND:
+        if self._round_ended or self._round_requests >= limit:
             self._round_ended = True
             return TERMINATE_MESSAGING
         self._round_requests += 1
 
-        choice = _message_choice(state, requests_left=MESSAGE_REQUESTS_PER_ROUND - self._round_requests)
+        choice = _message_choice(state, requests_left=limit - self._round_requests)
         value, _ = self._ask(choice, state, context, counter="message_calls")
         if value is None:
             self._log("[llm] message: FALLBACK to ending the discussion round (no valid model answer in time)")

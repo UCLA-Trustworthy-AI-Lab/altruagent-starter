@@ -22,7 +22,7 @@ from altruagent import RESIGN, TERMINATE_MESSAGING, DecisionContext, SendMessage
 from altruagent.mcp_game import MCPGameSession
 from altruagent.models import GameState, LegalAction
 from altruagent.runner import DecisionError, _validate_decision, run_game
-from examples import llm_agent, smoke_agent
+from examples import llm_agent, pokemon_llm_agent, smoke_agent
 from examples.llm import providers
 from examples.llm.base import Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
 from examples.llm.providers import OpenAIProvider, ProviderError, provider_from_env
@@ -314,6 +314,38 @@ def test_no_legal_actions_is_a_clear_error():
 # -- Pokémon ---------------------------------------------------------------------------------
 
 
+def test_pokemon_strategy_entry_point_routes_all_three_phases(monkeypatch):
+    provider = FakeProvider(
+        _answer(action_id="draft_pick:b"),
+        _answer(bring=ROSTER[:4], leads=ROSTER[:2]),
+        _answer(slot_0={"option": 0, "target": 1}, slot_1={"option": 0, "target": None}),
+        _answer(action_id="3"),
+    )
+    monkeypatch.setattr(pokemon_llm_agent, "provider_from_env", lambda: provider)
+    strategy = pokemon_llm_agent.STRATEGY_FILE.read_text(encoding="utf-8").strip()
+    agent = pokemon_llm_agent.create_agent()
+
+    draft = agent.choose_action(_state(*_draft("a", "b"), phase="draft"), POKEMON)
+    preview = agent.choose_action(_state(_lineup(), phase="team_preview"), POKEMON)
+    battle = agent.choose_action(
+        _state(_doubles([_move("fakeout", [1])], [_move("protect", [])])), POKEMON
+    )
+    vote = agent.choose_action(_state({"action_id": "3", "label": "Vote for Player3"}), WEREWOLF)
+
+    assert draft.action.action_id == "draft_pick:b"
+    assert preview.action == {"type": "select_lineup", "bring": ROSTER[:4], "leads": ROSTER[:2]}
+    assert battle.action == {
+        "type": "doubles_turn",
+        "slot_0": {"type": "move", "move_id": "fakeout", "target": 1},
+        "slot_1": {"type": "move", "move_id": "protect"},
+    }
+    assert vote.action.action_id == "3"
+    system_prompts = [call["messages"][0]["content"] for call in provider.calls]
+    assert strategy
+    assert all(strategy in prompt for prompt in system_prompts[:3])
+    assert strategy not in system_prompts[3]
+
+
 def test_pokemon_draft_pick():
     observation = {"phase": "draft", "available_cards": [{"card_id": "b", "species": "Incineroar"}], "rosters": {}}
     provider = FakeProvider(_answer(action_id="draft_pick:b", reasoning_summary="Incineroar for Intimidate."))
@@ -525,17 +557,23 @@ def test_werewolf_message_invalid_recipient_retries_and_long_text_is_capped():
 
 def test_werewolf_discussion_round_is_bounded_and_ends():
     provider = FakeProvider(
-        {"decision": "send", "message": "one", "recipient": None},
-        {"decision": "send", "message": "two", "recipient": None},
+        *({"decision": "send", "message": f"Message {n}", "recipient": 5 if n == 2 else None}
+          for n in range(1, 7)),
     )
     agent = _agent(provider)
     state = _ww(phase="messaging", version=5)
 
-    replies = [agent.choose_message(state, WEREWOLF) for _ in range(4)]
+    replies = [agent.choose_message(state, WEREWOLF) for _ in range(7)]
 
-    assert [r.content for r in replies[:2]] == ["one", "two"]
-    assert replies[2] is TERMINATE_MESSAGING and replies[3] is TERMINATE_MESSAGING
-    assert agent.message_calls == llm_agent.MESSAGE_REQUESTS_PER_ROUND == 2
+    assert [r.content for r in replies[:5]] == [f"Message {n}" for n in range(1, 6)]
+    assert replies[1].recipients == [5]
+    assert replies[5] is TERMINATE_MESSAGING and replies[6] is TERMINATE_MESSAGING
+    assert agent.message_calls == 5
+    assert "at most 0 more chance(s)" in provider.prompt(4)["instructions"]
+
+    next_day = agent.choose_message(_ww(phase="messaging", version=9), WEREWOLF)
+    assert next_day.content == "Message 6"
+    assert "at most 4 more chance(s)" in provider.prompt(5)["instructions"]
 
 
 def test_werewolf_model_ending_the_round_stops_further_message_calls_until_next_round():
