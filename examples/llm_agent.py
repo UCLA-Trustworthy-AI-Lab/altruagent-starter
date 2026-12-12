@@ -31,7 +31,9 @@ type in ``REALTIME_PLAYERS``; it answers each view with a batch, or
 ``altruagent.WAIT`` when there is nothing to send, and learns from every
 ``play_action`` answer through ``on_action_result``. The Red Alert player is
 in ``examples/llm/redalert.py``; the Honor of Kings 5v5 player (five heroes,
-one order each, in real time or lockstep) is in ``examples/llm/hok.py``. A
+one order each, in real time or lockstep) is in ``examples/llm/hok.py``; the
+Cell Arena player (one heading a move, with a model-free fallback) is in
+``examples/llm/cellarena.py``. A
 real-time game with no player raises ``UnsupportedStructuredAction`` rather
 than guessing.
 
@@ -76,7 +78,7 @@ from altruagent import (
     SendMessage,
     WithReasoning,
 )
-from examples.llm import hok, pokemon, redalert
+from examples.llm import cellarena, hok, pokemon, redalert
 from examples.llm.base import AdapterFactory, Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
 from examples.llm.providers import LLMProvider, ProviderError, provider_from_env
 
@@ -90,6 +92,7 @@ STRUCTURED_ADAPTERS: dict[str, AdapterFactory] = {**pokemon.ADAPTERS}
 REALTIME_PLAYERS: dict[str, Callable[..., Any]] = {
     "red_alert": redalert.RedAlertPlayer,
     hok.GAME_TYPE: hok.HokPlayer,
+    cellarena.GAME_TYPE: cellarena.CellArenaPlayer,
 }
 
 # Games whose player also takes their lockstep states (Honor of Kings: one
