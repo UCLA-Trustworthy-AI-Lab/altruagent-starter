@@ -10,6 +10,11 @@ Each view, the model is shown a compact copy of the observation and answers
 with one point to head for, plus optional splits and ejects. The answer is
 checked and clamped here before it is sent; the server stays authoritative.
 
+The prompt is pre-digested: ``nearby`` lists the other cells with their
+edge-to-edge gap and who can eat whom, and ``simple_rule_suggests`` is the
+heuristic's move. A model call takes about a second, so when a bigger cell
+is already close the player flees at once without asking (``REFLEX_FLEE``).
+
 When the model can't answer (an error, a malformed answer, the call cap or
 a backoff after errors) the player does not stand still: it plays
 ``heuristic_move`` — flee the nearest threat, else chase prey, else eat the
@@ -57,10 +62,14 @@ THREAT_MARGIN = 300.0  # a bigger cell nearer than r + their r + this is a threa
 FLEE_DISTANCE = 1000.0
 SECTOR_DISTANCE = 1000.0
 
+FLEE_REASON = "Fleeing a bigger cell."
+MAX_NEARBY_SHOWN = 8
+
 FALLBACK_CAP = "cap"
 FALLBACK_ERROR = "error"
 FALLBACK_BAD_ANSWER = "bad_answer"
 FALLBACK_BACKOFF = "backoff"
+REFLEX_FLEE = "reflex_flee"  # a bigger cell is close: flee now, no model call
 
 ANSWER_SCHEMA = object_schema(
     {
@@ -150,6 +159,47 @@ def move(x: int, y: int, *, split: int = 0, eject: int = 0, duration_ms: int = D
     return action
 
 
+def nearest_threat(obs: dict) -> tuple[tuple[float, float, float], tuple[float, float]] | None:
+    """The nearest other cell close enough to eat one of ours, and the
+    position of our cell it threatens; None when nothing is that close."""
+    cells = _my_cells(obs)
+    others = _others(obs, {cell[0] for cell in cells})
+    best = None
+    for _, cx, cy, cr in cells:
+        for o in others:
+            gap = math.hypot(o[0] - cx, o[1] - cy) - cr - o[2]
+            if o[2] >= cr * EAT_RATIO and gap < THREAT_MARGIN and (best is None or gap < best[0]):
+                best = (gap, o, (cx, cy))
+    return None if best is None else (best[1], best[2])
+
+
+def nearby(obs: dict, limit: int = MAX_NEARBY_SHOWN) -> list[dict]:
+    """Other visible cells, nearest first, measured from our biggest cell:
+    edge-to-edge distance and who can eat whom (the 1.15x radius rule)."""
+    cells = _my_cells(obs)
+    if not cells:
+        return []
+    _, mx, my, mr = max(cells, key=lambda cell: cell[3])
+    smallest = min(cell[3] for cell in cells)
+    out = []
+    for row in _list(obs.get("players")):
+        if not (isinstance(row, list) and len(row) >= 5) or row[0] in {c[0] for c in cells}:
+            continue
+        x, y, r = _num(row[2]), _num(row[3]), _num(row[4])
+        if x is None or y is None or r is None:
+            continue
+        if r >= smallest * EAT_RATIO:
+            relation = "can_eat_you" if r >= mr * EAT_RATIO else "can_eat_your_smaller_pieces"
+        elif mr >= r * EAT_RATIO:
+            relation = "you_can_eat_it"
+        else:
+            relation = "similar_size"
+        out.append({"seat": row[1], "x": int(x), "y": int(y), "r": int(r),
+                    "gap": int(max(0.0, math.hypot(x - mx, y - my) - mr - r)), "relation": relation})
+    out.sort(key=lambda o: o["gap"])
+    return out[:limit]
+
+
 def heuristic_move(obs: dict) -> tuple[dict, str] | None:
     """A model-free move from one observation, with a one-line reason: flee
     the nearest cell that could eat us, else chase the nearest one we could
@@ -164,13 +214,13 @@ def heuristic_move(obs: dict) -> tuple[dict, str] | None:
     def distance(x: float, y: float) -> float:
         return math.hypot(x - mx, y - my)
 
-    threats = [o for o in others if o[2] >= mr * EAT_RATIO and distance(o[0], o[1]) < mr + o[2] + THREAT_MARGIN]
-    if threats:
-        tx, ty, _ = min(threats, key=lambda o: distance(o[0], o[1]))
-        dx, dy = mx - tx, my - ty
+    threat = nearest_threat(obs)
+    if threat is not None:
+        (tx, ty, _), (cx, cy) = threat
+        dx, dy = cx - tx, cy - ty
         norm = math.hypot(dx, dy) or 1.0
-        x, y = _clamp_point(obs, mx + dx / norm * FLEE_DISTANCE, my + dy / norm * FLEE_DISTANCE)
-        return move(x, y), "Fleeing a bigger cell."
+        x, y = _clamp_point(obs, cx + dx / norm * FLEE_DISTANCE, cy + dy / norm * FLEE_DISTANCE)
+        return move(x, y), FLEE_REASON
 
     prey = [o for o in others if mr >= o[2] * EAT_RATIO]
     if prey:
@@ -207,6 +257,7 @@ def build_user_prompt(raw: dict, obs: dict) -> str:
         "map": obs.get("map"),
         "me": {key: me.get(key) for key in ("mass", "cells", "can_split", "can_eject", "merge_in_ms", "intent")},
         "view": obs.get("view"),
+        "nearby": nearby(obs),
         "players": _list(obs.get("players"))[:MAX_PLAYERS_SHOWN],
         "viruses": _list(obs.get("viruses"))[:MAX_VIRUSES_SHOWN],
         "food": _list(obs.get("food"))[:MAX_FOOD_SHOWN],
@@ -215,6 +266,9 @@ def build_user_prompt(raw: dict, obs: dict) -> str:
         "alive": obs.get("alive"),
         "events": _list(obs.get("events"))[-MAX_EVENTS_SHOWN:],
     }
+    planned = heuristic_move(obs)
+    if planned is not None:
+        view["simple_rule_suggests"] = {**planned[0]["move"], "why": planned[1]}
     return json.dumps(view, separators=(",", ":"), default=str)
 
 
@@ -234,6 +288,11 @@ def build_system_prompt(config: dict | None) -> str:
         f"({MIN_DURATION_MS}-{MAX_DURATION_MS}: how long the move holds before you stop). "
         "Coordinates: origin top-left, y grows downward. Cells in players are "
         "[cell_id, seat_index, x, y, r, mass]; your own are also in me.cells. "
+        "nearby lists other cells nearest first with gap (edge-to-edge distance from "
+        "your biggest cell) and relation: stay well away from anything that "
+        "can_eat_you, chase what you_can_eat_it, and remember a split makes your pieces "
+        "smaller, so a split near a bigger cell gets you eaten. simple_rule_suggests is "
+        "a safe default move; improve on it only when you see a better one. "
         "reasoning_summary is one short public sentence for spectators."
         + (f"\nObservation fields: {fields_text}" if fields_text else "")
     )
@@ -277,6 +336,10 @@ class CellArenaPlayer:
             return self._fallback(obs, FALLBACK_CAP)
         if self._clock() < self._backoff_until:
             return self._fallback(obs, FALLBACK_BACKOFF)
+        if nearest_threat(obs) is not None:
+            # A model call takes about a second; a bigger cell this close
+            # does not give us one.
+            return self._fallback(obs, REFLEX_FLEE)
         messages = [
             {"role": "system", "content": self._system_prompt()},
             {"role": "user", "content": build_user_prompt(raw, obs)},
@@ -323,13 +386,13 @@ class CellArenaPlayer:
         count = self.fallbacks.get(reason, 0) + 1
         self.fallbacks[reason] = count
         # cap and backoff repeat on every decision while they last: log the first.
-        if reason not in (FALLBACK_CAP, FALLBACK_BACKOFF) or count == 1:
+        if reason not in (FALLBACK_CAP, FALLBACK_BACKOFF, REFLEX_FLEE) or count == 1:
             self._log(f"[llm] cellarena: FALLBACK ({reason}), heuristic move" + (f": {detail[:200]}" if detail else ""))
         planned = heuristic_move(obs)
         if planned is None:
             return WAIT
         action, why = planned
-        return WithReasoning(action, f"Fallback: {why}")
+        return WithReasoning(action, why if reason == REFLEX_FLEE else f"Fallback: {why}")
 
     def _use_config(self, config: dict | None) -> None:
         if isinstance(config, dict) and config is not self._config:

@@ -7,6 +7,7 @@ GameAPI emits (gameapi/src/gameapi/runtime_adapters/cellarena_adapter.py
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
@@ -188,6 +189,34 @@ def test_refusals_are_counted():
     player.on_action_result({"error": "INVALID_ACTION", "detail": "bad"}, CTX)
     player.on_action_result({"status": "in_progress"}, CTX)
     assert player.refused == 1
+
+
+def test_close_threat_flees_without_a_model_call():
+    provider, player = _player()
+    view = obs(players=[[9, 1, 1150, 1000, 80, 640]])
+    decision = player.choose_action(state(view), CTX)
+    assert _unwrap(decision)["move"]["x"] < 1000
+    assert decision.reasoning_summary == "Fleeing a bigger cell."
+    assert provider.calls == [] and player.fallbacks == {"reflex_flee": 1}
+
+
+def test_threat_to_a_smaller_piece_counts():
+    # Our big cell could not be eaten, but our small split piece could.
+    view = obs(cells=[[1, 1000, 1000, 60, 360], [2, 2000, 2000, 20, 40]], players=[[9, 1, 2060, 2000, 30, 90]])
+    (tx, ty, _), (cx, cy) = cellarena.nearest_threat(view)
+    assert (tx, ty, cx, cy) == (2060, 2000, 2000, 2000)
+    assert cellarena.heuristic_move(view)[0]["move"]["x"] < 2000
+
+
+def test_prompt_has_nearby_relations_and_a_suggestion():
+    provider, player = _player(answer())
+    view = obs(players=[[9, 1, 1500, 1000, 20, 40], [8, 2, 1000, 1500, 100, 1000], [7, 3, 1000, 600, 41, 168]])
+    player.choose_action(state(view), CTX)
+    prompt = json.loads(provider.calls[0]["messages"][1]["content"])
+    relations = {o["seat"]: o["relation"] for o in prompt["nearby"]}
+    assert relations == {1: "you_can_eat_it", 2: "can_eat_you", 3: "similar_size"}
+    assert [o["gap"] for o in prompt["nearby"]] == sorted(o["gap"] for o in prompt["nearby"])
+    assert prompt["simple_rule_suggests"]["why"] == "Chasing a smaller cell."
 
 
 # -- the heuristic --------------------------------------------------------------------------
