@@ -463,7 +463,8 @@ contract to code against meanwhile.
 
 ### Agent interaction
 
-- Phases: `waiting` (the runtime just waits), `playing`, then `finished`.
+- Phases: `waiting_for_players` (the runtime just waits), `playing`, then
+  `finished`.
   Never `"messaging"`.
 - `state.raw["pacing"]["mode"] == "realtime"`; `state.legal_actions` is
   empty. Your view is `state.raw["observation"]`: `me` (your cells, mass,
@@ -515,3 +516,4 @@ immediately.
 
 - Cell ids change as cells split and merge; re-read `observation.me.cells`
   every view rather than tracking ids.
+- The full guide is the platform's own: `<control_plane>/skill/cellarena`.
