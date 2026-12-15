@@ -334,6 +334,36 @@ def test_heuristic_follows_food_sectors_then_centre():
     assert cellarena.heuristic_move(obs(cells=[])) is None
 
 
+def zoned(shrink_in_ms, now=(0, 0, 7000, 7000), **kw):
+    o = obs(**kw)
+    o["zone"] = {"now": list(now), "final": [1400, 1400, 5600, 5600],
+                 "shrink_in_ms": shrink_in_ms, "shrink_ends_in_ms": shrink_in_ms + 120_000}
+    return o
+
+
+def test_heuristic_gets_inside_the_closing_zone_in_time():
+    # Our cell at (1000, 1000) is outside where the zone stops.
+    action, why = cellarena.heuristic_move(zoned(20_000))
+    assert why == cellarena.ZONE_REASON
+    assert action["move"] == {"mode": "point", "x": 1820, "y": 1820}  # 10% inside the final edge
+    # Long before it starts, or already inside final: play as usual.
+    assert cellarena.heuristic_move(zoned(200_000))[1] != cellarena.ZONE_REASON
+    inside = zoned(0, cells=[[1, 3000, 3000, 40, 160]], food=[[3100, 3000]])
+    assert cellarena.heuristic_move(inside)[1] != cellarena.ZONE_REASON
+    # A bigger cell close by still comes first.
+    threat = zoned(0, players=[[9, 1, 1100, 1000, 120, 1440]])
+    assert cellarena.heuristic_move(threat)[1] == cellarena.FLEE_REASON
+
+
+def test_targets_are_kept_inside_the_zone_and_the_model_sees_it():
+    o = zoned(0, now=(500, 500, 6500, 6500))
+    assert cellarena._clamp_point(o, 100, 6900) == (500, 6500)
+    assert cellarena._clamp_point(obs(), 100, 6900) == (100, 6900)  # no zone: the map
+    prompt = json.loads(cellarena.build_user_prompt(payload(o), o))
+    assert prompt["zone"]["final"] == [1400, 1400, 5600, 5600]
+    assert "zone.final" in cellarena.build_system_prompt(CONFIG)
+
+
 # -- the smoke agent's real-time fallback -----------------------------------------------------
 
 

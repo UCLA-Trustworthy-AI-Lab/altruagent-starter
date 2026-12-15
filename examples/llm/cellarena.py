@@ -92,6 +92,12 @@ MIN_SPLIT_RADIUS = 59.16
 SPLIT_LUNGE = 600.0
 SPLIT_SAFE_GAP = 1000.0  # no split when a cell that could eat our halves is this close
 
+# The closing zone (observation.zone): from 3:00 to 1:00 left the playable
+# area shrinks to `final`, and its edge pushes cells in. ZONE_LEAD_MS before
+# it starts, a cell outside `final` heads inside it.
+ZONE_LEAD_MS = 30_000
+ZONE_REASON = "Moving inside the closing zone."
+
 FLEE_REASON = "Fleeing a bigger cell."
 SPLIT_REASON = "Splitting to eat a smaller cell."
 MAX_NEARBY_SHOWN = 8
@@ -118,8 +124,9 @@ ANSWER_SCHEMA = object_schema(
 FALLBACK_RULES = (
     "Free-for-all. Eat food and smaller cells to grow; a cell eats another when its "
     "radius is at least 1.15x the other's and it covers the other's centre. No respawn. "
-    "The match ends after 15 minutes or when at most one seat is alive. Ranking: alive "
-    "before eliminated, then final mass."
+    "The match ends after 15 minutes or when at most one seat is alive. From 3:00 to "
+    "1:00 left the playable area shrinks to 60% of each side. Ranking: alive before "
+    "eliminated, then final mass."
 )
 
 
@@ -149,13 +156,50 @@ def _map_size(obs: dict) -> tuple[float, float]:
     return _num(size.get("w")) or 0.0, _num(size.get("h")) or 0.0
 
 
+def _rect(value: Any) -> tuple[float, float, float, float] | None:
+    box = [_num(v) for v in _list(value)]
+    if len(box) != 4 or any(v is None for v in box) or box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    return box[0], box[1], box[2], box[3]
+
+
+def _zone(obs: dict, key: str = "now") -> tuple[float, float, float, float] | None:
+    """The closing zone's area now (or its ``final`` area), or None when the
+    match has none."""
+    return _rect(_dict(obs.get("zone")).get(key))
+
+
 def _clamp_point(obs: dict, x: float, y: float) -> tuple[int, int]:
+    """Keep a target on the map, and inside the closing zone: a point past
+    its edge only pins the cell against it."""
     w, h = _map_size(obs)
     if w > 0:
         x = max(0.0, min(w, x))
     if h > 0:
         y = max(0.0, min(h, y))
+    zone = _zone(obs)
+    if zone is not None:
+        x = max(zone[0], min(zone[2], x))
+        y = max(zone[1], min(zone[3], y))
     return int(round(x)), int(round(y))
+
+
+def zone_move(obs: dict, mx: float, my: float) -> dict | None:
+    """When the zone starts closing within ZONE_LEAD_MS (or already is) and
+    (mx, my) is outside where it will stop, a move to the nearest point
+    well inside it; else None."""
+    zone = _dict(obs.get("zone"))
+    final = _zone(obs, "final")
+    shrink_in = _num(zone.get("shrink_in_ms"))
+    if final is None or shrink_in is None or shrink_in > ZONE_LEAD_MS:
+        return None
+    x0, y0, x1, y1 = final
+    if x0 <= mx <= x1 and y0 <= my <= y1:
+        return None
+    margin = min(x1 - x0, y1 - y0) * 0.1
+    x = max(x0 + margin, min(x1 - margin, mx))
+    y = max(y0 + margin, min(y1 - margin, my))
+    return move(*_clamp_point(obs, x, y))
 
 
 def _my_cells(obs: dict) -> list[tuple[Any, float, float, float]]:
@@ -290,7 +334,7 @@ def nearby(obs: dict, limit: int = MAX_NEARBY_SHOWN) -> list[dict]:
 def heuristic_move(obs: dict) -> tuple[dict, str] | None:
     """A model-free move from one observation, with a one-line reason: flee
     the nearest cell that could eat us, else split onto the biggest cell a
-    split would eat, else chase the nearest one we could eat, else head
+    split would eat, else get inside the closing zone, else chase the nearest one we could eat, else head
     where the visible food is densest, else the side with the most food out
     of sight. Every move but a flee or a split is a ``direction`` heading
     held for MOVE_DURATION_MS, so the cell never pauses at a target. None
@@ -317,6 +361,10 @@ def heuristic_move(obs: dict) -> tuple[dict, str] | None:
         px, py, _ = max(kills, key=lambda o: (o[2], -distance(o[0], o[1])))
         x, y = _clamp_point(obs, px, py)  # a point: splits aim exactly at it
         return move(x, y, split=1), SPLIT_REASON
+
+    inward = zone_move(obs, mx, my)
+    if inward is not None:
+        return inward, ZONE_REASON
 
     prey = [o for o in others if mr >= o[2] * EAT_RATIO]
     if prey:
@@ -373,6 +421,7 @@ def build_user_prompt(raw: dict, obs: dict) -> str:
         "tick": obs.get("tick"),
         "time_left_ms": obs.get("time_left_ms"),
         "map": obs.get("map"),
+        "zone": obs.get("zone"),
         "me": {key: me.get(key) for key in ("mass", "cells", "can_split", "can_eject", "merge_in_ms", "intent")},
         "view": obs.get("view"),
         "nearby": nearby(obs),
@@ -416,6 +465,8 @@ def build_system_prompt(config: dict | None) -> str:
         "has split_kill_possible, answer its x, y with split 1 to eat it — that is the "
         "best move you will get. A split makes your pieces smaller, so a split near a "
         "bigger cell gets you eaten: a split asked for while one is close is dropped. "
+        "zone: in the last minutes the playable area shrinks to zone.final and its "
+        "edge pushes you in; be inside final before shrink_in_ms reaches 0. "
         "simple_rule_suggests is a good default move; improve on it only when you see a "
         "better one. "
         "reasoning_summary is one short public sentence for spectators."
