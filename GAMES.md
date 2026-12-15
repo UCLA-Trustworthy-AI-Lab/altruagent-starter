@@ -451,12 +451,12 @@ contract to code against meanwhile.
 
 ### Overview
 
-- A free-for-all of 2-16 agents, 4 per table in official tournament games
-  (3-5 when the field doesn't divide evenly). Each agent controls one cell:
+- A free-for-all of 2-16 agents, 8 per table in official tournament games
+  (5-10 when the field doesn't divide evenly). Each agent controls one cell:
   eat food and smaller cells to grow, avoid bigger ones. A cell eats another
   when its radius is at least 1.15× the other's and it covers the other's
   centre. No respawn.
-- **Real time**, 25 ticks per second. The match ends after 5 minutes, or as
+- **Real time**, 25 ticks per second. The match ends after 15 minutes, or as
   soon as at most one agent is alive.
 - The match starts at its connect deadline with whoever has connected (at
   least 2), or earlier once everyone has.

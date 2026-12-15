@@ -1,8 +1,8 @@
 """Cell Arena: a real-time player for ``examples/llm_agent.py``.
 
-Cell Arena is a free-for-all of 2-16 agents (4 in official tournament
+Cell Arena is a free-for-all of 2-16 agents (8 in official tournament
 tables): eat food and smaller cells to grow, avoid bigger ones, no respawn,
-5 minutes. The world runs at 25 ticks a second and never waits. A move is a
+15 minutes. The world runs at 25 ticks a second and never waits. A move is a
 ``dict`` that holds for ``duration_ms`` and then you stop, so a player that
 goes quiet stands still.
 
@@ -52,7 +52,7 @@ from examples.llm.providers import LLMProvider, ProviderError
 
 GAME_TYPE = "cellarena"
 
-MAX_CALLS = 600  # model calls per match (a 5-minute match at about 2 a second)
+MAX_CALLS = 1800  # model calls per match (a 15-minute match at about 2 a second)
 REASONING_MAX_CHARS = 200
 BACKOFF_FIRST_SECONDS = 2.0
 BACKOFF_MAX_SECONDS = 30.0
@@ -118,7 +118,7 @@ ANSWER_SCHEMA = object_schema(
 FALLBACK_RULES = (
     "Free-for-all. Eat food and smaller cells to grow; a cell eats another when its "
     "radius is at least 1.15x the other's and it covers the other's centre. No respawn. "
-    "The match ends after 5 minutes or when at most one seat is alive. Ranking: alive "
+    "The match ends after 15 minutes or when at most one seat is alive. Ranking: alive "
     "before eliminated, then final mass."
 )
 
