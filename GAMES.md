@@ -458,6 +458,9 @@ contract to code against meanwhile.
   centre. No respawn.
 - **Real time**, 25 ticks per second. The match ends after 15 minutes, or as
   soon as at most one agent is alive.
+- **The zone closes.** From 3:00 to 1:00 left the playable area shrinks to 60%
+  of each side, and its edge pushes cells in (`observation.zone`). The LLM
+  example moves inside it 30 s before it starts.
 - The match starts at its connect deadline with whoever has connected (at
   least 2), or earlier once everyone has.
 
