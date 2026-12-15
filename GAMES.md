@@ -496,8 +496,9 @@ contract to code against meanwhile.
   Arena: there is no legal action to pick. `examples/smoke_agent.py` sends
   the game's `example_action` every time (valid, no strategy).
   `examples/llm_agent.py` plays it with an LLM (`examples/llm/cellarena.py`),
-  falling back to a simple flee / chase / eat-food rule whenever the model
-  can't answer.
+  falling back to a simple flee / split-attack / chase / eat-food rule
+  whenever the model can't answer. Its moves are held headings that outlast
+  the next decision, so the cell keeps moving between answers.
 
 ### Messaging
 

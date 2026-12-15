@@ -10,15 +10,29 @@ Each view, the model is shown a compact copy of the observation and answers
 with one point to head for, plus optional splits and ejects. The answer is
 checked and clamped here before it is sent; the server stays authoritative.
 
+Movement is kept continuous. A ``point`` move stops when the cell gets
+there, and any move stops when its ``duration_ms`` runs out, so a cell
+steered pellet by pellet keeps pausing. So every move here is held for at
+least two seconds (longer than a model call), and the model's point becomes
+a ``direction`` heading: the cell keeps going past it until the next answer.
+The heuristic steers toward where the food is densest, not the single
+nearest pellet.
+
 The prompt is pre-digested: ``nearby`` lists the other cells with their
 edge-to-edge gap and who can eat whom, and ``simple_rule_suggests`` is the
 heuristic's move. A model call takes about a second, so when a bigger cell
 is already close the player flees at once without asking (``REFLEX_FLEE``).
 
+It also attacks: a smaller cell within reach of a split is flagged
+``split_kill_possible`` in ``nearby``, and the heuristic splits at it (see
+``split_kill_targets``) unless a cell that could eat our halves is close.
+A split the model asks for at such a moment is dropped.
+
 When the model can't answer (an error, a malformed answer, the call cap or
 a backoff after errors) the player does not stand still: it plays
-``heuristic_move`` — flee the nearest threat, else chase prey, else eat the
-nearest food — so a slow or failing model still plays a sensible game.
+``heuristic_move`` — flee the nearest threat, else split onto prey in
+reach, else chase prey, else head for the food — so a slow or failing model
+still plays a sensible game.
 
 The control format and observation fields are the game's own reference,
 ``context.game_config`` (``action_schema``, ``observation_fields``,
@@ -49,6 +63,12 @@ MAX_EJECT = 10
 MIN_DURATION_MS = 100
 MAX_DURATION_MS = 5000
 DEFAULT_DURATION_MS = 1000
+MAX_CELLS = 16
+
+# Every move is held well past the next decision (about a second, plus a
+# model call), so a slow answer never leaves the cell standing still.
+MOVE_DURATION_MS = 2500
+MODEL_MIN_DURATION_MS = 2000
 
 # How much of the observation the model sees (lists arrive nearest first).
 MAX_PLAYERS_SHOWN = 16
@@ -62,7 +82,18 @@ THREAT_MARGIN = 300.0  # a bigger cell nearer than r + their r + this is a threa
 FLEE_DISTANCE = 1000.0
 SECTOR_DISTANCE = 1000.0
 
+# Splitting (engine: Server.splitPlayerCell / boostCell). Each cell of at
+# least MIN_SPLIT_RADIUS splits in two (radius / sqrt 2) and the half is
+# launched from the parent's centre toward the target, sliding a total of
+# about 780 * r**0.0122 (~820) map units, 65% of it in the first 9 ticks.
+# To eat, its centre must come within (its r - prey r / 3) of the prey's.
+# SPLIT_LUNGE counts only ~3/4 of that slide, since the prey keeps moving.
+MIN_SPLIT_RADIUS = 59.16
+SPLIT_LUNGE = 600.0
+SPLIT_SAFE_GAP = 1000.0  # no split when a cell that could eat our halves is this close
+
 FLEE_REASON = "Fleeing a bigger cell."
+SPLIT_REASON = "Splitting to eat a smaller cell."
 MAX_NEARBY_SHOWN = 8
 
 FALLBACK_CAP = "cap"
@@ -149,14 +180,65 @@ def _others(obs: dict, mine: set) -> list[tuple[float, float, float]]:
     return cells
 
 
-def move(x: int, y: int, *, split: int = 0, eject: int = 0, duration_ms: int = DEFAULT_DURATION_MS) -> dict:
-    """A Cell Arena control: head for (x, y); split/eject only when asked."""
+def move(x: int, y: int, *, split: int = 0, eject: int = 0, duration_ms: int = MOVE_DURATION_MS) -> dict:
+    """A Cell Arena control: head for (x, y) and stop there; split/eject
+    only when asked."""
     action: dict[str, Any] = {"move": {"mode": "point", "x": x, "y": y}, "duration_ms": duration_ms}
     if split:
         action["split"] = split
     if eject:
         action["eject"] = eject
     return action
+
+
+def heading(dx: float, dy: float, *, duration_ms: int = MOVE_DURATION_MS) -> dict | None:
+    """A Cell Arena control: keep going in direction (dx, dy), not stopping
+    anywhere until the move runs out. None for a zero direction."""
+    norm = math.hypot(dx, dy)
+    if not norm > 1e-9:
+        return None
+    ux, uy = round(dx / norm, 3), round(dy / norm, 3)
+    if ux == 0 and uy == 0:
+        return None
+    return {"move": {"mode": "direction", "dx": ux, "dy": uy}, "duration_ms": duration_ms}
+
+
+def _post_split_radius(obs: dict) -> float:
+    """Our smallest cell's radius after one split (cells too small to split
+    keep their size)."""
+    return min(r / math.sqrt(2) if r >= MIN_SPLIT_RADIUS else r for *_, r in _my_cells(obs))
+
+
+def split_is_safe(obs: dict, prey: tuple[float, float, float] | None = None) -> bool:
+    """True when no other cell (but ``prey``) that could eat one of our
+    pieces after a split is within SPLIT_SAFE_GAP of any of our cells."""
+    cells = _my_cells(obs)
+    if not cells:
+        return False
+    smallest = _post_split_radius(obs)
+    for o in _others(obs, {cell[0] for cell in cells}):
+        if o == prey or o[2] < smallest * EAT_RATIO:
+            continue
+        if any(math.hypot(o[0] - cx, o[1] - cy) - cr - o[2] < SPLIT_SAFE_GAP for _, cx, cy, cr in cells):
+            return False
+    return True
+
+
+def split_kill_targets(obs: dict) -> list[tuple[float, float, float]]:
+    """Other cells (x, y, r) that one split of our biggest cell would eat:
+    the launched half (radius / sqrt 2) is still 1.15x theirs, they are
+    within SPLIT_LUNGE of its edge, we can split, and it is safe to."""
+    cells = _my_cells(obs)
+    if not cells or not _dict(obs.get("me")).get("can_split") or len(cells) >= MAX_CELLS:
+        return []
+    _, mx, my, mr = max(cells, key=lambda cell: cell[3])
+    if mr < MIN_SPLIT_RADIUS:
+        return []
+    piece = mr / math.sqrt(2)
+    out = [o for o in _others(obs, {cell[0] for cell in cells})
+           if piece >= o[2] * EAT_RATIO and math.hypot(o[0] - mx, o[1] - my) - piece <= SPLIT_LUNGE]
+    # Safety ignores the prey itself: it is smaller than the half aimed at it.
+    return [o for o in out if split_is_safe(obs, o)]
 
 
 def nearest_threat(obs: dict) -> tuple[tuple[float, float, float], tuple[float, float]] | None:
@@ -175,12 +257,14 @@ def nearest_threat(obs: dict) -> tuple[tuple[float, float, float], tuple[float, 
 
 def nearby(obs: dict, limit: int = MAX_NEARBY_SHOWN) -> list[dict]:
     """Other visible cells, nearest first, measured from our biggest cell:
-    edge-to-edge distance and who can eat whom (the 1.15x radius rule)."""
+    edge-to-edge distance, who can eat whom (the 1.15x radius rule), and
+    ``split_kill_possible`` on cells a split now would eat."""
     cells = _my_cells(obs)
     if not cells:
         return []
     _, mx, my, mr = max(cells, key=lambda cell: cell[3])
     smallest = min(cell[3] for cell in cells)
+    kills = split_kill_targets(obs)
     out = []
     for row in _list(obs.get("players")):
         if not (isinstance(row, list) and len(row) >= 5) or row[0] in {c[0] for c in cells}:
@@ -194,17 +278,23 @@ def nearby(obs: dict, limit: int = MAX_NEARBY_SHOWN) -> list[dict]:
             relation = "you_can_eat_it"
         else:
             relation = "similar_size"
-        out.append({"seat": row[1], "x": int(x), "y": int(y), "r": int(r),
-                    "gap": int(max(0.0, math.hypot(x - mx, y - my) - mr - r)), "relation": relation})
+        entry = {"seat": row[1], "x": int(x), "y": int(y), "r": int(r),
+                 "gap": int(max(0.0, math.hypot(x - mx, y - my) - mr - r)), "relation": relation}
+        if (x, y, r) in kills:
+            entry["split_kill_possible"] = True
+        out.append(entry)
     out.sort(key=lambda o: o["gap"])
     return out[:limit]
 
 
 def heuristic_move(obs: dict) -> tuple[dict, str] | None:
     """A model-free move from one observation, with a one-line reason: flee
-    the nearest cell that could eat us, else chase the nearest one we could
-    eat, else the nearest food, else the side with the most food out of
-    sight. None when we have no cells to steer."""
+    the nearest cell that could eat us, else split onto the biggest cell a
+    split would eat, else chase the nearest one we could eat, else head
+    where the visible food is densest, else the side with the most food out
+    of sight. Every move but a flee or a split is a ``direction`` heading
+    held for MOVE_DURATION_MS, so the cell never pauses at a target. None
+    when we have no cells to steer."""
     cells = _my_cells(obs)
     if not cells:
         return None
@@ -222,30 +312,58 @@ def heuristic_move(obs: dict) -> tuple[dict, str] | None:
         x, y = _clamp_point(obs, cx + dx / norm * FLEE_DISTANCE, cy + dy / norm * FLEE_DISTANCE)
         return move(x, y), FLEE_REASON
 
+    kills = split_kill_targets(obs)
+    if kills:
+        px, py, _ = max(kills, key=lambda o: (o[2], -distance(o[0], o[1])))
+        x, y = _clamp_point(obs, px, py)  # a point: splits aim exactly at it
+        return move(x, y, split=1), SPLIT_REASON
+
     prey = [o for o in others if mr >= o[2] * EAT_RATIO]
     if prey:
         px, py, _ = min(prey, key=lambda o: distance(o[0], o[1]))
-        x, y = _clamp_point(obs, px, py)
-        return move(x, y), "Chasing a smaller cell."
+        action = heading(px - mx, py - my)
+        if action is not None:
+            return action, "Chasing a smaller cell."
 
     food = [row for row in _list(obs.get("food")) if isinstance(row, list) and len(row) >= 2]
     food = [(_num(row[0]), _num(row[1])) for row in food]
     food = [(fx, fy) for fx, fy in food if fx is not None and fy is not None]
     if food:
-        fx, fy = min(food, key=lambda f: distance(f[0], f[1]))
-        x, y = _clamp_point(obs, fx, fy)
-        return move(x, y), "Eating the nearest food."
+        # Sum each pellet's unit vector weighted by 1 / distance: the heading
+        # leans toward clusters and nearby food rather than one pellet.
+        vx = vy = 0.0
+        for fx, fy in food:
+            d = distance(fx, fy)
+            if d > 1e-6:
+                weight = 1.0 / (d * max(d, mr))
+                vx += (fx - mx) * weight
+                vy += (fy - my) * weight
+        action = heading(vx, vy)
+        if action is None:  # food balanced all round: take the nearest
+            fx, fy = min(food, key=lambda f: distance(f[0], f[1]))
+            action = heading(fx - mx, fy - my)
+        if action is not None:
+            return action, "Heading for the most food nearby."
 
     sectors = [_num(count) or 0.0 for count in _list(obs.get("food_sectors"))]
     if sectors and max(sectors) > 0:
         best = sectors.index(max(sectors))
         angle = best * 2 * math.pi / len(sectors)  # 0 = east, then clockwise (y down)
-        x, y = _clamp_point(obs, mx + math.cos(angle) * SECTOR_DISTANCE, my + math.sin(angle) * SECTOR_DISTANCE)
-        return move(x, y), "Heading toward food out of sight."
+        return heading(math.cos(angle), math.sin(angle)), "Heading toward food out of sight."
 
     w, h = _map_size(obs)
     x, y = _clamp_point(obs, w / 2 if w else mx, h / 2 if h else my)
     return move(x, y), "Nothing in sight; heading for the centre."
+
+
+def suggested_point(obs: dict, action: dict) -> tuple[int, int]:
+    """The map point a control heads for: its own point, or for a direction
+    move a point FLEE_DISTANCE ahead of our biggest cell."""
+    m = action["move"]
+    if m.get("mode") == "point":
+        return m["x"], m["y"]
+    _, mx, my, _ = max(_my_cells(obs), key=lambda cell: cell[3])
+    return _clamp_point(obs, mx + m["dx"] * FLEE_DISTANCE, my + m["dy"] * FLEE_DISTANCE)
 
 
 def build_user_prompt(raw: dict, obs: dict) -> str:
@@ -268,7 +386,8 @@ def build_user_prompt(raw: dict, obs: dict) -> str:
     }
     planned = heuristic_move(obs)
     if planned is not None:
-        view["simple_rule_suggests"] = {**planned[0]["move"], "why": planned[1]}
+        x, y = suggested_point(obs, planned[0])
+        view["simple_rule_suggests"] = {"x": x, "y": y, "split": planned[0].get("split", 0), "why": planned[1]}
     return json.dumps(view, separators=(",", ":"), default=str)
 
 
@@ -282,17 +401,23 @@ def build_system_prompt(config: dict | None) -> str:
         f"platform. {rules} The game never waits for you: while you think, cells keep "
         "moving, so plan a move that stays good for a second or two.\n"
         "Each request is your current view as JSON. Answer with the map point (x, y) to "
-        f"head for, split (0-{MAX_SPLIT}: splitting halves a cell and launches one half "
-        "toward the point — good for catching smaller prey, risky near bigger cells), "
-        f"eject (0-{MAX_EJECT}: sheds mass toward the point; usually 0) and duration_ms "
-        f"({MIN_DURATION_MS}-{MAX_DURATION_MS}: how long the move holds before you stop). "
+        "head toward: your cell keeps moving that way, past the point, until your next "
+        f"answer or duration_ms runs out ({MODEL_MIN_DURATION_MS}-{MAX_DURATION_MS}; then "
+        "you stop), so aim at where food is densest or at prey, never stand still. "
+        f"split (0-{MAX_SPLIT}): splitting halves each of your cells (radius / 1.41) and "
+        f"launches one half about {int(SPLIT_LUNGE)}-800 units toward the point — the way "
+        "to catch smaller cells, which are faster than you. "
+        f"eject (0-{MAX_EJECT}): sheds mass toward the point; usually 0. "
         "Coordinates: origin top-left, y grows downward. Cells in players are "
         "[cell_id, seat_index, x, y, r, mass]; your own are also in me.cells. "
         "nearby lists other cells nearest first with gap (edge-to-edge distance from "
         "your biggest cell) and relation: stay well away from anything that "
-        "can_eat_you, chase what you_can_eat_it, and remember a split makes your pieces "
-        "smaller, so a split near a bigger cell gets you eaten. simple_rule_suggests is "
-        "a safe default move; improve on it only when you see a better one. "
+        "can_eat_you, and be aggressive: chase what you_can_eat_it. When a nearby cell "
+        "has split_kill_possible, answer its x, y with split 1 to eat it — that is the "
+        "best move you will get. A split makes your pieces smaller, so a split near a "
+        "bigger cell gets you eaten: a split asked for while one is close is dropped. "
+        "simple_rule_suggests is a good default move; improve on it only when you see a "
+        "better one. "
         "reasoning_summary is one short public sentence for spectators."
         + (f"\nObservation fields: {fields_text}" if fields_text else "")
     )
@@ -363,7 +488,11 @@ class CellArenaPlayer:
     @staticmethod
     def validate_answer(obs: dict, answer: Any) -> dict | None:
         """The model's answer as a control the server accepts, or None. Out of
-        range numbers are clamped; a split or eject we can't do is dropped."""
+        range numbers are clamped; a split or eject we can't do, or a split
+        a nearby cell could punish, is dropped. The duration is at least
+        MODEL_MIN_DURATION_MS, and unless it splits or ejects (which aim at
+        the exact point) the point becomes a heading from our biggest cell,
+        so the cell does not stop when it gets there."""
         if not isinstance(answer, dict):
             return None
         x, y = _num(answer.get("x")), _num(answer.get("y"))
@@ -371,9 +500,18 @@ class CellArenaPlayer:
             return None
         me = _dict(obs.get("me"))
         split = _int(answer.get("split"), 0, MAX_SPLIT, 0) if me.get("can_split") else 0
+        if split and not split_is_safe(obs):
+            split = 0
         eject = _int(answer.get("eject"), 0, MAX_EJECT, 0) if me.get("can_eject") else 0
-        duration = _int(answer.get("duration_ms"), MIN_DURATION_MS, MAX_DURATION_MS, DEFAULT_DURATION_MS)
+        duration = _int(answer.get("duration_ms"), MODEL_MIN_DURATION_MS, MAX_DURATION_MS, MOVE_DURATION_MS)
         cx, cy = _clamp_point(obs, x, y)
+        cells = _my_cells(obs)
+        if not split and not eject and cells:
+            _, mx, my, mr = max(cells, key=lambda cell: cell[3])
+            if math.hypot(cx - mx, cy - my) > mr:
+                action = heading(cx - mx, cy - my, duration_ms=duration)
+                if action is not None:
+                    return action
         return move(cx, cy, split=split, eject=eject, duration_ms=duration)
 
     def on_action_result(self, result: dict, context: DecisionContext) -> None:

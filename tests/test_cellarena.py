@@ -122,10 +122,16 @@ def test_registered_for_llm_agent():
     assert REALTIME_PLAYERS["cellarena"] is cellarena.CellArenaPlayer
 
 
-def test_model_answer_becomes_a_point_move():
+TO_MODEL_POINT = {"mode": "direction", "dx": 0.555, "dy": 0.832}  # (1000, 1000) -> (2000, 2500)
+FOOD_HEADING = {"mode": "direction", "dx": 0.996, "dy": 0.091}  # obs()'s two pellets, mostly east
+
+
+def test_model_answer_becomes_a_held_heading():
+    # The point becomes a direction (the cell does not stop there) and the
+    # duration is floored so a slow next answer does not strand the cell.
     provider, player = _player(answer())
     decision = player.choose_action(state(), CONFIG_CTX)
-    assert _unwrap(decision) == {"move": {"mode": "point", "x": 2000, "y": 2500}, "duration_ms": 1500}
+    assert _unwrap(decision) == {"move": TO_MODEL_POINT, "duration_ms": cellarena.MODEL_MIN_DURATION_MS}
     assert decision.reasoning_summary == "Going for food."
     call = provider.calls[0]
     assert call["schema_name"] == "cellarena_move"
@@ -143,14 +149,31 @@ def test_answer_is_clamped_and_impossible_split_dropped():
 
 def test_split_kept_when_allowed():
     _, player = _player(answer(split=2))
-    assert _unwrap(player.choose_action(state(), CTX))["split"] == 2
+    action = _unwrap(player.choose_action(state(), CTX))
+    assert action["split"] == 2
+    assert action["move"] == {"mode": "point", "x": 2000, "y": 2500}  # splits aim at the exact point
+
+
+def test_model_point_on_our_cell_stays_a_point():
+    _, player = _player(answer(x=1010, y=1000, duration_ms=3000))
+    assert _unwrap(player.choose_action(state(), CTX)) == {
+        "move": {"mode": "point", "x": 1010, "y": 1000}, "duration_ms": 3000,
+    }
+
+
+def test_model_split_dropped_when_a_bigger_cell_is_close():
+    # Not a threat to us whole (no reflex flee), but it could eat our halves.
+    _, player = _player(answer(split=1))
+    view = obs(cells=[[1, 1000, 1000, 100, 1000]], players=[[9, 1, 1700, 1000, 90, 810]])
+    action = _unwrap(player.choose_action(state(view), CTX))
+    assert "split" not in action and action["move"] == TO_MODEL_POINT
 
 
 @pytest.mark.parametrize("bad", [None, [], {"x": "a", "y": 1}, {"x": True, "y": 3}, {"y": 3}])
 def test_malformed_answer_plays_heuristic(bad):
     _, player = _player(bad)
     decision = player.choose_action(state(), CTX)
-    assert _unwrap(decision)["move"] == {"mode": "point", "x": 1100, "y": 1000}  # nearest food
+    assert _unwrap(decision)["move"] == FOOD_HEADING
     assert decision.reasoning_summary.startswith("Fallback:")
     assert player.fallbacks == {"bad_answer": 1}
 
@@ -158,12 +181,12 @@ def test_malformed_answer_plays_heuristic(bad):
 def test_provider_error_backs_off_with_heuristic_moves():
     clock = Clock()
     provider, player = _player(ProviderError("HTTP 500"), answer(), clock=clock)
-    assert _unwrap(player.choose_action(state(), CTX))["move"]["x"] == 1100
+    assert _unwrap(player.choose_action(state(), CTX))["move"] == FOOD_HEADING
     # Within the backoff no model call is made, but the cell keeps moving.
-    assert _unwrap(player.choose_action(state(), CTX))["move"]["x"] == 1100
+    assert _unwrap(player.choose_action(state(), CTX))["move"] == FOOD_HEADING
     assert len(provider.calls) == 1
     clock.now += cellarena.BACKOFF_FIRST_SECONDS
-    assert _unwrap(player.choose_action(state(), CTX))["move"]["x"] == 2000
+    assert _unwrap(player.choose_action(state(), CTX))["move"] == TO_MODEL_POINT
     assert player.fallbacks == {"error": 1, "backoff": 1}
 
 
@@ -216,7 +239,19 @@ def test_prompt_has_nearby_relations_and_a_suggestion():
     relations = {o["seat"]: o["relation"] for o in prompt["nearby"]}
     assert relations == {1: "you_can_eat_it", 2: "can_eat_you", 3: "similar_size"}
     assert [o["gap"] for o in prompt["nearby"]] == sorted(o["gap"] for o in prompt["nearby"])
-    assert prompt["simple_rule_suggests"]["why"] == "Chasing a smaller cell."
+    assert prompt["simple_rule_suggests"] == {"x": 2000, "y": 1000, "split": 0, "why": "Chasing a smaller cell."}
+    assert not any("split_kill_possible" in o for o in prompt["nearby"])  # r 40: too small to split
+
+
+def test_prompt_flags_split_kill_and_tells_the_model():
+    provider, player = _player(answer())
+    view = obs(cells=[[1, 1000, 1000, 100, 1000]], players=[[9, 1, 1500, 1000, 50, 250]])
+    player.choose_action(state(view), CTX)
+    system, user = (m["content"] for m in provider.calls[0]["messages"])
+    assert "split_kill_possible" in system
+    prompt = json.loads(user)
+    assert prompt["nearby"][0]["split_kill_possible"] is True
+    assert prompt["simple_rule_suggests"] == {"x": 1500, "y": 1000, "split": 1, "why": cellarena.SPLIT_REASON}
 
 
 # -- the heuristic --------------------------------------------------------------------------
@@ -226,25 +261,74 @@ def test_heuristic_flees_a_bigger_cell():
     view = obs(players=[[9, 1, 1200, 1000, 80, 640]])
     action, why = cellarena.heuristic_move(view)
     assert action["move"]["x"] < 1000 and action["move"]["y"] == 1000
+    assert "split" not in action and action["duration_ms"] == cellarena.MOVE_DURATION_MS
     assert why == "Fleeing a bigger cell."
+
+
+def test_heuristic_flees_rather_than_split_attacks():
+    # Prey in split range, but a bigger cell is closer still: flee.
+    view = obs(cells=[[1, 1000, 1000, 100, 1000]],
+               players=[[9, 1, 1500, 1000, 50, 250], [8, 2, 800, 1000, 130, 1690]])
+    action, why = cellarena.heuristic_move(view)
+    assert why == "Fleeing a bigger cell." and "split" not in action
 
 
 def test_heuristic_chases_smaller_cell_before_food():
     view = obs(players=[[9, 1, 1600, 1000, 20, 40]])
     action, why = cellarena.heuristic_move(view)
-    assert action["move"] == {"mode": "point", "x": 1600, "y": 1000}
+    assert action == {"move": {"mode": "direction", "dx": 1.0, "dy": 0.0}, "duration_ms": cellarena.MOVE_DURATION_MS}
     assert why == "Chasing a smaller cell."
+
+
+def test_heuristic_split_attacks_prey_in_reach():
+    # r 100 splits into halves of r 70.7, which is >= 1.15 x 50; prey 400 away.
+    view = obs(cells=[[1, 1000, 1000, 100, 1000]], players=[[9, 1, 1400, 1300, 50, 250]])
+    action, why = cellarena.heuristic_move(view)
+    assert action == {"move": {"mode": "point", "x": 1400, "y": 1300}, "split": 1,
+                      "duration_ms": cellarena.MOVE_DURATION_MS}
+    assert why == cellarena.SPLIT_REASON
+
+
+@pytest.mark.parametrize("cells, prey, can_split", [
+    ([[1, 1000, 1000, 100, 1000]], [9, 1, 1500, 1000, 70, 490], True),   # half (70.7) not 1.15x its 70
+    ([[1, 1000, 1000, 100, 1000]], [9, 1, 2000, 1000, 50, 250], True),   # out of split range
+    ([[1, 1000, 1000, 100, 1000]], [9, 1, 1500, 1000, 50, 250], False),  # can't split now
+    ([[1, 1000, 1000, 55, 300]], [9, 1, 1200, 1000, 20, 40], True),      # too small to split
+])
+def test_heuristic_only_chases_when_a_split_would_not_eat(cells, prey, can_split):
+    view = obs(cells=cells, players=[prey], can_split=can_split)
+    assert cellarena.split_kill_targets(view) == []
+    assert cellarena.heuristic_move(view)[1] == "Chasing a smaller cell."
+
+
+def test_heuristic_does_not_split_near_a_cell_that_eats_halves():
+    # The big cell is far enough not to be a threat to us whole (no flee),
+    # but it could eat a half of us.
+    view = obs(cells=[[1, 1000, 1000, 100, 1000]],
+               players=[[9, 1, 1400, 1000, 50, 250], [8, 2, 1000, 1700, 90, 810]])
+    assert cellarena.nearest_threat(view) is None
+    action, why = cellarena.heuristic_move(view)
+    assert "split" not in action and why == "Chasing a smaller cell."
 
 
 def test_heuristic_ignores_equal_sized_cells():
     view = obs(players=[[9, 1, 1050, 1000, 42, 170]])
-    assert cellarena.heuristic_move(view)[1] == "Eating the nearest food."
+    assert cellarena.heuristic_move(view)[1] == "Heading for the most food nearby."
+
+
+def test_heuristic_heads_for_a_food_cluster_not_the_nearest_pellet():
+    # One pellet just west, a cluster of five a little further east.
+    cluster = [[1300 + 20 * i, 1000 + 10 * i] for i in range(5)]
+    action, why = cellarena.heuristic_move(obs(food=[[900, 1000]] + cluster))
+    assert action["move"]["mode"] == "direction" and action["move"]["dx"] > 0.9
+    assert action["duration_ms"] == cellarena.MOVE_DURATION_MS
+    assert why == "Heading for the most food nearby."
 
 
 def test_heuristic_follows_food_sectors_then_centre():
     south = [0, 0, 5, 0, 0, 0, 0, 0]
     action, _ = cellarena.heuristic_move(obs(food=[], sectors=south))
-    assert action["move"] == {"mode": "point", "x": 1000, "y": 2000}
+    assert action["move"] == {"mode": "direction", "dx": 0.0, "dy": 1.0}
     action, why = cellarena.heuristic_move(obs(food=[]))
     assert action["move"] == {"mode": "point", "x": 3500, "y": 3500}
     assert cellarena.heuristic_move(obs(cells=[])) is None
@@ -286,5 +370,5 @@ def test_runner_plays_cellarena_with_the_llm_agent():
     game.queue_play_action(accepted).queue_result(result_dict())
     agent = LLMAgent(FakeProvider(answer()), log=lambda _: None)
     run_game(game, CTX, agent, sleep=lambda s: None)
-    assert game.play_action_calls[0]["action"]["move"] == {"mode": "point", "x": 2000, "y": 2500}
+    assert game.play_action_calls[0]["action"]["move"] == TO_MODEL_POINT
     assert game.play_action_calls[0]["reasoning_summary"] == "Going for food."
