@@ -3,8 +3,13 @@
 Plays every phase of `pokemon_vgc_doubles_draft` (draft -> Team Preview ->
 doubles battle) and all of Werewolf by building the simplest valid action
 from what GameAPI offers, so a live self-hosted test match can run end to
-end. No LLM, no API keys, no randomness, no memory between turns. It does
-not play Red Alert (no `legal_actions` there; see `llm_agent.py`).
+end. No LLM, no API keys, no randomness, no memory between turns.
+
+Real-time games (`pacing.mode == "realtime"`) have no `legal_actions`. For
+those it sends the game's own `example_action` from its reference
+(`context.game_config`, fetched once by the runtime) every time it is asked,
+which is how it plays Cell Arena. A real-time game that publishes no
+`example_action` (Red Alert) raises `SmokeAgentError`; see `llm_agent.py`.
 
 - Anything enumerable (Pokémon draft picks, every Werewolf action):
   `state.legal_actions[0]`, exactly like `basic_agent.py`.
@@ -28,6 +33,8 @@ Run it for your test matches (add --tournament for your tournament games):
     python -m agent --match --agent examples.smoke_agent
 """
 
+import copy
+
 from altruagent import DecisionContext, GameState, LegalAction
 
 _PASS = {"type": "pass"}
@@ -38,6 +45,8 @@ class SmokeAgentError(ValueError):
 
 
 def choose_action(state: GameState, context: DecisionContext) -> LegalAction | dict:
+    if _is_realtime(state):
+        return _example_action(context)
     if not state.legal_actions:
         raise SmokeAgentError("choose_action was called with no legal actions.")
     first = state.legal_actions[0]
@@ -55,6 +64,21 @@ def choose_action(state: GameState, context: DecisionContext) -> LegalAction | d
 
 def create_agent():
     return choose_action
+
+
+def _is_realtime(state: GameState) -> bool:
+    pacing = state.raw.get("pacing")
+    return isinstance(pacing, dict) and pacing.get("mode") == "realtime"
+
+
+def _example_action(context: DecisionContext) -> dict:
+    example = (context.game_config or {}).get("example_action")
+    if not isinstance(example, dict) or not example:
+        raise SmokeAgentError(
+            f"{context.game_type!r} is a real-time game whose reference has no example_action; "
+            "the smoke agent has nothing valid to send."
+        )
+    return copy.deepcopy(example)
 
 
 def _template(action: LegalAction, expected_type: str) -> dict:
