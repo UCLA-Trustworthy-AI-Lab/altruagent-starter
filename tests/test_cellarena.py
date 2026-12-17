@@ -224,11 +224,27 @@ def test_close_threat_flees_without_a_model_call():
 
 
 def test_threat_to_a_smaller_piece_counts():
-    # Our big cell could not be eaten, but our small split piece could.
-    view = obs(cells=[[1, 1000, 1000, 60, 360], [2, 2000, 2000, 20, 40]], players=[[9, 1, 2060, 2000, 30, 90]])
+    # Our big cell could not be eaten, but our small split piece could, and
+    # the big cell could not eat the attacker either.
+    view = obs(cells=[[1, 1000, 1000, 60, 360], [2, 2000, 2000, 20, 40]], players=[[9, 1, 2090, 2000, 60, 360]])
     (tx, ty, _), (cx, cy) = cellarena.nearest_threat(view)
-    assert (tx, ty, cx, cy) == (2060, 2000, 2000, 2000)
+    assert (tx, ty, cx, cy) == (2090, 2000, 2000, 2000)
     assert cellarena.heuristic_move(view)[0]["move"]["x"] < 2000
+
+
+def test_a_cell_our_biggest_can_eat_is_chased_not_fled():
+    # It could eat our small piece, but our big cell can eat it: no running.
+    view = obs(cells=[[1, 1000, 1000, 60, 360], [2, 2000, 2000, 20, 40]], players=[[9, 1, 2060, 2000, 30, 90]])
+    assert cellarena.nearest_threat(view) is None
+    assert cellarena.heuristic_move(view)[1] == "Chasing a smaller cell."
+
+
+def test_a_small_piece_from_an_earlier_split_does_not_block_a_split_kill():
+    # The r 40 cell could eat our r 20 piece but not the r 70.7 halves a split makes.
+    view = obs(cells=[[1, 1000, 1000, 100, 1000], [2, 1000, 1400, 20, 40]],
+               players=[[9, 1, 1400, 1000, 50, 250], [8, 2, 1000, 1800, 40, 160]])
+    assert cellarena.split_is_safe(view)
+    assert cellarena.heuristic_move(view)[1] == cellarena.SPLIT_REASON
 
 
 def test_prompt_has_nearby_relations_and_a_suggestion():

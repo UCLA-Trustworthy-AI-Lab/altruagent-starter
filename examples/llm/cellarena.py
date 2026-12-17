@@ -248,9 +248,12 @@ def heading(dx: float, dy: float, *, duration_ms: int = MOVE_DURATION_MS) -> dic
 
 
 def _post_split_radius(obs: dict) -> float:
-    """Our smallest cell's radius after one split (cells too small to split
-    keep their size)."""
-    return min(r / math.sqrt(2) if r >= MIN_SPLIT_RADIUS else r for *_, r in _my_cells(obs))
+    """The smallest half one split makes. Pieces too small to split are left
+    out: a split leaves them as they were, so it puts them in no new danger
+    (counting them blocked nearly every split once we had split before)."""
+    radii = [r for *_, r in _my_cells(obs)]
+    halves = [r / math.sqrt(2) for r in radii if r >= MIN_SPLIT_RADIUS]
+    return min(halves) if halves else min(radii)
 
 
 def split_is_safe(obs: dict, prey: tuple[float, float, float] | None = None) -> bool:
@@ -287,9 +290,12 @@ def split_kill_targets(obs: dict) -> list[tuple[float, float, float]]:
 
 def nearest_threat(obs: dict) -> tuple[tuple[float, float, float], tuple[float, float]] | None:
     """The nearest other cell close enough to eat one of ours, and the
-    position of our cell it threatens; None when nothing is that close."""
+    position of our cell it threatens; None when nothing is that close.
+    A cell our biggest could eat is not a threat but prey: fleeing it to
+    save a small piece made a split player run and chase by turns."""
     cells = _my_cells(obs)
-    others = _others(obs, {cell[0] for cell in cells})
+    biggest = max((cell[3] for cell in cells), default=0.0)
+    others = [o for o in _others(obs, {cell[0] for cell in cells}) if biggest < o[2] * EAT_RATIO]
     best = None
     for _, cx, cy, cr in cells:
         for o in others:
